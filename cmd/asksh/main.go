@@ -107,11 +107,17 @@ func runSetup(args []string) error {
 		return nil
 	}
 
-	fmt.Printf("✓ Saved %s\n", paths.DisplayFromHome(res.ConfigPath))
-	userShell := detectShell()
-	rcFile, snippet := setup.ShellHookHint(userShell)
-	fmt.Printf("\nTo bind `?` at an empty prompt in %s, add this to %s:\n  %s\n", userShell, rcFile, snippet)
+	writeSetupSuccess(os.Stdout, res.ConfigPath, detectShell(), os.Getenv("ASKSH_FROM_INSTALLER") == "")
 	return nil
+}
+
+func writeSetupSuccess(w io.Writer, configPath, userShell string, showShellHint bool) {
+	fmt.Fprintf(w, "✓ Saved %s\n", paths.DisplayFromHome(configPath))
+	if !showShellHint {
+		return
+	}
+	rcFile, snippet := setup.ShellHookHint(userShell)
+	fmt.Fprintf(w, "\nTo bind `?` at an empty prompt in %s, add this to %s:\n  %s\n", userShell, rcFile, snippet)
 }
 
 func runInline(args []string) error {

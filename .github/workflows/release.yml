@@ -25,6 +25,9 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      - name: Lint installer
+        run: shellcheck -s sh install.sh
+
   build:
     needs: test
     runs-on: ubuntu-24.04
@@ -138,3 +141,38 @@ jobs:
               --generate-notes \
               --verify-tag
           fi
+
+  deploy-installer:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-asksh-installer
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EXE_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$EXE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+        env:
+          EXE_SSH_KEY: ${{ secrets.EXE_SSH_KEY }}
+          EXE_KNOWN_HOSTS: ${{ secrets.EXE_KNOWN_HOSTS }}
+
+      - name: Sync install.sh to asksh.exe.xyz
+        run: |
+          rsync -avz \
+            -e "ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            install.sh asksh.exe.xyz:/var/www/asksh-setup/install.sh
+
+      - name: Verify live installer
+        run: |
+          curl -fsSL https://setup.asksh.ai | head -n 1 | grep -qx '#!/bin/sh'

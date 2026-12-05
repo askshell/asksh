@@ -6,6 +6,12 @@ you quickly ask an agent for help.
 ## Install
 
 ```sh
+curl -fsSL https://setup.asksh.ai | sh
+```
+
+Or install from source:
+
+```sh
 go install ./cmd/asksh
 ```
 
