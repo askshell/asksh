@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -34,10 +34,6 @@ type ShellCall struct {
 
 // ExecuteShellStreaming runs a shell command in its own process group, streaming preview lines at 50ms intervals.
 func ExecuteShellStreaming(ctx context.Context, call ShellCall, onPreview func([]string)) Outcome {
-	shell := strings.TrimSpace(call.Shell)
-	if shell == "" {
-		shell = "sh"
-	}
 	timeoutSecs := call.TimeoutSecs
 	if timeoutSecs <= 0 {
 		timeoutSecs = defaultShellTimeoutSecs
@@ -50,12 +46,13 @@ func ExecuteShellStreaming(ctx context.Context, call ShellCall, onPreview func([
 	defer cancel()
 
 	start := time.Now()
-	cmd := exec.Command(shell, "-c", call.Command)
+	bin, args := shellCmdArgs(call.Shell, call.Command)
+	cmd := exec.Command(bin, args...)
 	if call.Dir != "" {
 		cmd.Dir = ResolveToolPath(call.Dir)
 	}
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -199,15 +196,19 @@ loop:
 	}
 }
 
-func killProcessGroup(proc *os.Process) {
-	if proc == nil || proc.Pid <= 0 {
-		return
+func shellCmdArgs(shell, command string) (string, []string) {
+	shell = strings.TrimSpace(shell)
+	if shell == "" {
+		if runtime.GOOS == "windows" {
+			return "cmd", []string{"/C", command}
+		}
+		return "sh", []string{"-c", command}
 	}
-	pgid := -proc.Pid
-	_ = syscall.Kill(pgid, syscall.SIGTERM)
-	time.AfterFunc(200*time.Millisecond, func() {
-		_ = syscall.Kill(pgid, syscall.SIGKILL)
-	})
+	base := strings.ToLower(filepath.Base(shell))
+	if base == "cmd" || base == "cmd.exe" {
+		return shell, []string{"/C", command}
+	}
+	return shell, []string{"-c", command}
 }
 
 // tailBuffer keeps up to 2 * maxStructuredOutputSize bytes from the end.
