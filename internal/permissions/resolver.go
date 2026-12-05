@@ -1,0 +1,456 @@
+package permissions
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	"github.com/bmatcuk/doublestar/v4"
+	"github.com/rselbach/asksh/internal/paths"
+)
+
+// Decision represents the outcome of evaluating a tool permission request.
+type Decision int
+
+const (
+	Ask Decision = iota
+	Allow
+	Deny
+)
+
+// ProjectScope describes where project-level "Always allow" rules should be saved.
+type ProjectScope int
+
+const (
+	ScopeWorkspace ProjectScope = iota
+	ScopeDirectory
+	ScopeHome
+)
+
+// ToolKind identifies the permission category for a client tool call.
+type ToolKind string
+
+const (
+	ToolRead         ToolKind = "Read"
+	ToolWrite        ToolKind = "Write"
+	ToolShell        ToolKind = "Shell"
+	ToolShellHistory ToolKind = "ShellHistory"
+	ToolLoadSkill    ToolKind = "LoadSkill"
+)
+
+// Request describes a client tool invocation to check against permission rules.
+type Request struct {
+	Kind       ToolKind
+	FilePath   string // for Read / Write
+	Command    string // for Shell
+	TargetDir  string // directory whose permission hierarchy applies
+	HasDynamic bool   // for LoadSkill: true if skill embeds shell commands
+}
+
+type ruleSection struct {
+	Allow []string `toml:"allow"`
+	Deny  []string `toml:"deny"`
+	Ask   []string `toml:"ask"`
+}
+
+type tomlDoc struct {
+	Permissions ruleSection `toml:"permissions"`
+}
+
+type loadedFile struct {
+	path  string
+	allow []Rule
+	deny  []Rule
+	ask   []Rule
+}
+
+// Resolver evaluates tool permission requests against layered .asksh/permissions.toml files.
+type Resolver struct {
+	files []loadedFile
+}
+
+// NewResolver walks upward from workingDir checking .asksh/permissions.toml and appends globalFile.
+func NewResolver(workingDir, globalFile string) (*Resolver, error) {
+	if workingDir == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			workingDir = cwd
+		}
+	}
+
+	var candidatePaths []string
+	if workingDir != "" {
+		cur, err := filepath.Abs(workingDir)
+		if err != nil {
+			cur = workingDir
+		}
+		for {
+			candidatePaths = append(candidatePaths, filepath.Join(cur, ".asksh", "permissions.toml"))
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	if globalFile != "" {
+		candidatePaths = append(candidatePaths, globalFile)
+	}
+
+	var files []loadedFile
+	seen := make(map[string]struct{}, len(candidatePaths))
+	for _, p := range candidatePaths {
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+
+		lf, ok, err := loadRuleFile(clean)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			files = append(files, lf)
+		}
+	}
+
+	return &Resolver{files: files}, nil
+}
+
+func loadRuleFile(path string) (loadedFile, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return loadedFile{}, false, nil
+		}
+		return loadedFile{}, false, fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	var doc tomlDoc
+	if err := toml.Unmarshal(data, &doc); err != nil {
+		return loadedFile{}, false, fmt.Errorf("parsing %s: %w", path, err)
+	}
+
+	parseSlice := func(raw []string) ([]Rule, error) {
+		out := make([]Rule, 0, len(raw))
+		for _, s := range raw {
+			r, err := ParseRule(s)
+			if err != nil {
+				return nil, fmt.Errorf("in %s: %w", path, err)
+			}
+			out = append(out, r)
+		}
+		return out, nil
+	}
+
+	allow, err := parseSlice(doc.Permissions.Allow)
+	if err != nil {
+		return loadedFile{}, false, err
+	}
+	deny, err := parseSlice(doc.Permissions.Deny)
+	if err != nil {
+		return loadedFile{}, false, err
+	}
+	ask, err := parseSlice(doc.Permissions.Ask)
+	if err != nil {
+		return loadedFile{}, false, err
+	}
+
+	return loadedFile{
+		path:  path,
+		allow: allow,
+		deny:  deny,
+		ask:   ask,
+	}, true, nil
+}
+
+// Check evaluates req using deepest-file-first and ask > deny > allow precedence.
+func (r *Resolver) Check(req Request) Decision {
+	// Static skills without embedded commands load without asking unless explicitly denied/asked.
+	defaultDecision := Ask
+	if req.Kind == ToolLoadSkill && !req.HasDynamic {
+		defaultDecision = Allow
+	}
+
+	if r == nil {
+		return defaultDecision
+	}
+
+	for _, f := range r.files {
+		for _, rule := range f.ask {
+			if matchesRule(req, rule, true) {
+				return Ask
+			}
+		}
+		for _, rule := range f.deny {
+			if matchesRule(req, rule, true) {
+				return Deny
+			}
+		}
+		if allCoveredBy(req, f.allow) {
+			return Allow
+		}
+	}
+
+	return defaultDecision
+}
+
+func matchesRule(req Request, rule Rule, prefixBare bool) bool {
+	switch req.Kind {
+	case ToolRead:
+		// Write implies Read.
+		if rule.Tool != string(ToolRead) && rule.Tool != string(ToolWrite) {
+			return false
+		}
+		if !rule.HasScope || rule.Scope == "*" {
+			return true
+		}
+		return fileMatchesScope(req.FilePath, rule.Scope)
+
+	case ToolWrite:
+		if rule.Tool != string(ToolWrite) {
+			return false
+		}
+		if !rule.HasScope || rule.Scope == "*" {
+			return true
+		}
+		return fileMatchesScope(req.FilePath, rule.Scope)
+
+	case ToolShell:
+		if rule.Tool != string(ToolShell) {
+			return false
+		}
+		if !rule.HasScope || rule.Scope == "*" {
+			return true
+		}
+		parsed := ParseShellCommand(req.Command)
+		for _, sub := range parsed.Subcommands {
+			if MatchShellPattern(sub.Words, rule.Scope, prefixBare) ||
+				MatchShellPattern(sub.Redirected, rule.Scope, prefixBare) {
+				return true
+			}
+		}
+		return false
+
+	case ToolShellHistory:
+		return rule.Tool == string(ToolShellHistory)
+
+	case ToolLoadSkill:
+		return rule.Tool == string(ToolLoadSkill)
+
+	default:
+		return false
+	}
+}
+
+func allCoveredBy(req Request, allowRules []Rule) bool {
+	if req.Kind != ToolShell {
+		for _, rule := range allowRules {
+			if matchesRule(req, rule, false) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, rule := range allowRules {
+		if rule.Tool == string(ToolShell) && (!rule.HasScope || rule.Scope == "*") {
+			return true
+		}
+	}
+
+	parsed := ParseShellCommand(req.Command)
+	if parsed.Opaque || len(parsed.Subcommands) == 0 {
+		return false
+	}
+
+	for _, sub := range parsed.Subcommands {
+		covered := false
+		for _, rule := range allowRules {
+			if rule.Tool != string(ToolShell) {
+				continue
+			}
+			if !rule.HasScope || rule.Scope == "*" {
+				covered = true
+				break
+			}
+			if MatchShellPattern(sub.Redirected, rule.Scope, false) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func fileMatchesScope(filePath, scope string) bool {
+	scope = filepath.ToSlash(paths.ExpandPath(scope))
+	if scope == "" {
+		return false
+	}
+
+	abs := absClean(filePath)
+	resolved := resolvePathWithSymlinks(abs)
+
+	spellings := []string{abs}
+	if resolved != abs {
+		spellings = append(spellings, resolved)
+	}
+
+	cwd, err := os.Getwd()
+	var resolvedCwd string
+	if err == nil {
+		if rc, err2 := filepath.EvalSymlinks(cwd); err2 == nil {
+			resolvedCwd = rc
+		}
+	}
+
+	scopes := []string{scope}
+	if strings.HasPrefix(scope, "/") && !strings.ContainsAny(scope, "*?[") {
+		if resolvedScope := resolvePathWithSymlinks(filepath.Clean(scope)); filepath.ToSlash(resolvedScope) != scope {
+			scopes = append(scopes, filepath.ToSlash(resolvedScope))
+		}
+	}
+
+	for _, sp := range spellings {
+		slash := filepath.ToSlash(sp)
+		for _, sc := range scopes {
+			if !strings.HasPrefix(sc, "/") {
+				if ok, _ := doublestar.Match(sc, filepath.Base(sp)); ok {
+					return true
+				}
+				if ok, _ := doublestar.Match(sc, slash); ok {
+					return true
+				}
+				for _, c := range []string{cwd, resolvedCwd} {
+					if c == "" {
+						continue
+					}
+					if rel, err := filepath.Rel(c, sp); err == nil && !strings.HasPrefix(rel, "..") {
+						if ok, _ := doublestar.Match(sc, filepath.ToSlash(rel)); ok {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			if ok, _ := doublestar.Match(sc, slash); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func absClean(p string) string {
+	expanded := paths.ExpandPath(p)
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return filepath.Clean(expanded)
+	}
+	return abs
+}
+
+func resolvePathWithSymlinks(abs string) string {
+	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+		return realPath
+	}
+	// Resolve existing prefix when file does not yet exist.
+	dir := filepath.Dir(abs)
+	base := filepath.Base(abs)
+	if dir == abs {
+		return abs
+	}
+	return filepath.Join(resolvePathWithSymlinks(dir), base)
+}
+
+// DetectProjectScope determines whether project-level rules belong to workspace, directory, or are disallowed ($HOME).
+func DetectProjectScope(vcsRoot, workingDir string) ProjectScope {
+	home, _ := os.UserHomeDir()
+	root := vcsRoot
+	if root == "" {
+		root = workingDir
+	}
+	if root != "" && home != "" && samePath(root, home) {
+		return ScopeHome
+	}
+	if vcsRoot != "" {
+		return ScopeWorkspace
+	}
+	return ScopeDirectory
+}
+
+func samePath(a, b string) bool {
+	ca := resolvePathWithSymlinks(absClean(a))
+	cb := resolvePathWithSymlinks(absClean(b))
+	return ca == cb
+}
+
+// ProjectPermissionsFile returns <root>/.asksh/permissions.toml.
+func ProjectPermissionsFile(root string) string {
+	return filepath.Join(root, ".asksh", "permissions.toml")
+}
+
+// WriteRule appends rule to the allow or deny list in filePath, creating it if needed without duplicates.
+func WriteRule(filePath string, rule Rule, disposition string) error {
+	if disposition != "allow" && disposition != "deny" {
+		return fmt.Errorf("invalid disposition %q", disposition)
+	}
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+		return fmt.Errorf("creating permissions dir: %w", err)
+	}
+
+	var doc tomlDoc
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("reading %s: %w", filePath, err)
+		}
+	} else if len(data) > 0 {
+		if err := toml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("parsing %s: %w", filePath, err)
+		}
+	}
+
+	ruleStr := rule.String()
+	switch disposition {
+	case "allow":
+		if !slices.Contains(doc.Permissions.Allow, ruleStr) {
+			doc.Permissions.Allow = append(doc.Permissions.Allow, ruleStr)
+		}
+	case "deny":
+		if !slices.Contains(doc.Permissions.Deny, ruleStr) {
+			doc.Permissions.Deny = append(doc.Permissions.Deny, ruleStr)
+		}
+	}
+
+	var buf strings.Builder
+	enc := toml.NewEncoder(&buf)
+	if err := enc.Encode(doc); err != nil {
+		return fmt.Errorf("encoding %s: %w", filePath, err)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(filePath), ".perm-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpName)
+	}()
+	if _, err := tmp.WriteString(buf.String()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filePath)
+}

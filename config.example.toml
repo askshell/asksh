@@ -1,0 +1,77 @@
+# Example configuration for asksh.
+# Copy to ~/.config/asksh/config.toml (or $ASKSH_CONFIG_DIR/config.toml).
+#
+# Environment overrides:
+#   ASKSH_BASE_URL, ASKSH_API_KEY, ASKSH_MODEL, ASKSH_YOLO,
+#   ASKSH_SESSION_CONTINUE, ASKSH_HISTORY_FILE
+
+# OpenAI-compatible base URL (asksh appends /chat/completions).
+# Examples:
+#   OpenRouter: https://openrouter.ai/api/v1
+#   DeepSeek:   https://api.deepseek.com/v1
+#   OpenAI:     https://api.openai.com/v1
+#   Ollama:     http://localhost:11434/v1
+base_url = "https://openrouter.ai/api/v1"
+
+# API key can be a literal string, an environment variable, or a command:
+api_key = { env = "OPENROUTER_API_KEY" }
+# api_key = "sk-or-v1-..."
+# api_key = { cmd = { run = "op", args = ["read", "op://Private/OpenRouter/credential"] } }
+
+# Default model ID or alias from [[models]] below.
+model = "sonnet"
+
+# How long to resume a session in the same directory/repo ("0" disables).
+session_continue = "1h"
+
+# Skip permission prompts for tool calls (use with caution).
+# yolo = false
+
+# Optional override for native shell history file.
+# history_file = "~/.zsh_history"
+
+# Optional extra HTTP headers ({{api_key}} is replaced with the resolved key).
+# [headers]
+# HTTP-Referer = "https://greendale.edu"
+# X-Title = "asksh"
+
+# Optional extra JSON fields merged into the chat-completions request body.
+# [body]
+# temperature = 0.2
+
+[capabilities]
+# Search native shell history (~/.zsh_history, ~/.bash_history, fish_history).
+enable_history_search = true
+# Allow read_file, edit_file, and write_file.
+enable_file_tools = true
+# Allow execute_shell_command.
+enable_command_execution = true
+
+[opening]
+# Include current working directory in the system prompt.
+send_cwd = true
+# Include the most recent shell command in the system prompt.
+send_last_command = false
+
+# Named model profiles for quick switching via /model or `model = "<alias>"`.
+[[models]]
+alias = "sonnet"
+name = "Claude Sonnet via OpenRouter"
+description = "Balanced reasoning and speed"
+model = "anthropic/claude-sonnet-4"
+
+[[models]]
+alias = "deepseek"
+name = "DeepSeek Chat"
+description = "Direct DeepSeek endpoint"
+model = "deepseek-chat"
+base_url = "https://api.deepseek.com/v1"
+api_key = { env = "DEEPSEEK_API_KEY" }
+
+[[models]]
+alias = "local"
+name = "Local Ollama"
+description = "Qwen 2.5 Coder on localhost"
+model = "qwen2.5-coder:7b"
+base_url = "http://localhost:11434/v1"
+api_key = ""
