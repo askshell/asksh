@@ -27,9 +27,10 @@ import (
 	"github.com/rselbach/asksh/internal/skills"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/tui"
+	"github.com/rselbach/asksh/internal/updater"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -59,6 +60,8 @@ func run(args []string) error {
 			return nil
 		case "setup":
 			return runSetup(args[1:])
+		case "update", "upgrade":
+			return runUpdate(args[1:])
 		case "inline":
 			return runInline(args[1:])
 		}
@@ -74,6 +77,7 @@ Usage:
   asksh inline [flags] [prompt...] Launch the inline assistant
   asksh setup [--config path]      Run interactive configuration wizard
   asksh init <zsh|bash|fish>       Print shell keybinding integration
+  asksh update                     Update asksh to the latest release
   asksh version                    Print version
 
 Flags:
@@ -118,6 +122,37 @@ func writeSetupSuccess(w io.Writer, configPath, userShell string, showShellHint 
 	}
 	rcFile, snippet := setup.ShellHookHint(userShell)
 	fmt.Fprintf(w, "\nTo bind `?` at an empty prompt in %s, add this to %s:\n  %s\n", userShell, rcFile, snippet)
+}
+
+func runUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil || len(fs.Args()) > 0 {
+		return errors.New("usage: asksh update")
+	}
+
+	res, err := updater.Update(context.Background(), updater.Options{
+		CurrentVersion: version,
+		CachePath:      paths.UpdateCheckFile(),
+		Progress:       os.Stdout,
+	})
+	if err != nil {
+		return err
+	}
+	writeUpdateResult(os.Stdout, res)
+	return nil
+}
+
+func writeUpdateResult(w io.Writer, res updater.Result) {
+	if res.AlreadyLatest {
+		_, _ = fmt.Fprintf(w, "asksh v%s is already up to date.\n", res.Updated)
+		return
+	}
+	if updater.IsReleaseVersion(res.Previous) {
+		_, _ = fmt.Fprintf(w, "✓ Updated asksh v%s → v%s (%s)\n", res.Previous, res.Updated, paths.DisplayFromHome(res.ExecPath))
+		return
+	}
+	_, _ = fmt.Fprintf(w, "✓ Installed asksh v%s (%s)\n", res.Updated, paths.DisplayFromHome(res.ExecPath))
 }
 
 func runInline(args []string) error {
@@ -300,6 +335,33 @@ func runInline(args []string) error {
 		SkillsOverflow: skillOverflow,
 	}
 
+	checker := updater.NewChecker(paths.UpdateCheckFile())
+	cachedUpdate, needsRefresh := checker.CachedCheck(version)
+	var updateNotice *tui.UpdateNotice
+	if cachedUpdate.Available() {
+		updateNotice = &tui.UpdateNotice{
+			Current: cachedUpdate.Current,
+			Latest:  cachedUpdate.Latest,
+		}
+	}
+	var checkUpdate func(context.Context) *tui.UpdateNotice
+	if needsRefresh {
+		checkUpdate = func(ctx context.Context) *tui.UpdateNotice {
+			info, err := checker.Refresh(ctx, version)
+			if err != nil {
+				logger.Printf("update check error: %v", err)
+				return nil
+			}
+			if !info.Available() {
+				return nil
+			}
+			return &tui.UpdateNotice{
+				Current: info.Current,
+				Latest:  info.Latest,
+			}
+		}
+	}
+
 	initialPrompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	deps := tui.Deps{
 		ConfigPath:    configPath,
@@ -321,6 +383,8 @@ func runInline(args []string) error {
 			}
 			return resolved, key, nil
 		},
+		UpdateNotice: updateNotice,
+		CheckUpdate:  checkUpdate,
 	}
 
 	fmt.Println()

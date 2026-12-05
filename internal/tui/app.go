@@ -48,6 +48,8 @@ type Deps struct {
 	SnapshotStore  *tools.SnapshotStore
 	UserShell      string
 	ResolvedAuthor func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error)
+	UpdateNotice   *UpdateNotice
+	CheckUpdate    func(ctx context.Context) *UpdateNotice
 }
 
 type slashCommand struct {
@@ -80,6 +82,10 @@ type dangerTimeoutMsg struct {
 
 type spinnerTickMsg struct{}
 
+type updateCheckMsg struct {
+	notice *UpdateNotice
+}
+
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // Model is the Bubble Tea v2 model driving the inline TUI.
@@ -94,6 +100,7 @@ type Model struct {
 	exiting      bool
 	result       Result
 	pushedEvents int
+	updateNotice *UpdateNotice
 
 	slashCmds    []slashCommand
 	slashMatches []slashCommand
@@ -129,6 +136,7 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 		ed:           newEditor(),
 		width:        80,
 		pushedEvents: min(fsm.ViewStart, len(fsm.Events)),
+		updateNotice: deps.UpdateNotice,
 		slashCmds:    cmds,
 	}
 	return m
@@ -139,12 +147,15 @@ func (m *Model) Result() Result {
 	return m.result
 }
 
-// Init submits any initial prompt and starts the spinner ticker.
+// Init submits any initial prompt and starts background checks.
 func (m *Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
 	if strings.TrimSpace(m.deps.InitialPrompt) != "" {
 		m.ed.PushHistory(strings.TrimSpace(m.deps.InitialPrompt))
 		cmds = append(cmds, m.applyEffects(m.fsm.SubmitPrompt(m.deps.InitialPrompt))...)
+	}
+	if m.deps.CheckUpdate != nil {
+		cmds = append(cmds, m.checkUpdateCmd())
 	}
 	return tea.Batch(cmds...)
 }
@@ -162,6 +173,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.fsm.State == agent.StateStreaming || m.fsm.State == agent.StateRunningTools {
 			m.spinnerIdx = (m.spinnerIdx + 1) % len(spinnerFrames)
 			return m, tickSpinner()
+		}
+		return m, nil
+
+	case updateCheckMsg:
+		if msg.notice != nil {
+			m.updateNotice = msg.notice
 		}
 		return m, nil
 
@@ -657,13 +674,20 @@ func tickSpinner() tea.Cmd {
 	})
 }
 
+func (m *Model) checkUpdateCmd() tea.Cmd {
+	fn := m.deps.CheckUpdate
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return updateCheckMsg{notice: fn(ctx)}
+	}
+}
+
 // View renders the inline terminal UI.
 func (m *Model) View() tea.View {
 	var sections []string
 
-	if m.deps.ResumeNotice != "" && m.pushedEvents == m.fsm.ViewStart {
-		sections = append(sections, dimStyle.Render(m.deps.ResumeNotice))
-	}
+	showResume := m.deps.ResumeNotice != "" && m.pushedEvents == m.fsm.ViewStart
 
 	unpushed := m.fsm.Events
 	if m.pushedEvents < len(m.fsm.Events) {
@@ -689,16 +713,39 @@ func (m *Model) View() tea.View {
 		statusLabel,
 		showSpinner,
 	)
+
+	if m.exiting {
+		if showResume {
+			sections = append(sections, dimStyle.Render(m.deps.ResumeNotice))
+		}
+		if conv != "" {
+			sections = append(sections, conv)
+		}
+		return tea.NewView(strings.Join(sections, "\n\n"))
+	}
+
+	updateRendered := ""
+	if m.updateNotice != nil {
+		updateRendered = renderUpdateNotice(*m.updateNotice, m.width)
+	}
+
+	if showResume && conv == "" && updateRendered != "" {
+		sections = append(sections, dimStyle.Render(m.deps.ResumeNotice)+"\n"+updateRendered)
+		updateRendered = ""
+	} else if showResume {
+		sections = append(sections, dimStyle.Render(m.deps.ResumeNotice))
+	}
+
 	if conv != "" {
 		sections = append(sections, conv)
 	}
 
-	if m.exiting {
-		return tea.NewView(strings.Join(sections, "\n\n"))
-	}
-
 	if m.fsm.State == agent.StateError && m.fsm.LastError != "" {
 		sections = append(sections, "  "+boldRedStyle.Render("Error: ")+redStyle.Render(m.fsm.LastError))
+	}
+
+	if updateRendered != "" {
+		sections = append(sections, updateRendered)
 	}
 
 	switch m.fsm.State {

@@ -556,6 +556,31 @@ func renderModelPicker(m *Model, width int) string {
 	return promptPanelStyle.Width(max(30, width-2)).Render(b.String())
 }
 
+// UpdateNotice holds version details shown in the inline update notice.
+type UpdateNotice struct {
+	Current string
+	Latest  string
+}
+
+func renderUpdateNotice(n UpdateNotice, width int) string {
+	cur := strings.TrimPrefix(strings.TrimSpace(n.Current), "v")
+	lat := strings.TrimPrefix(strings.TrimSpace(n.Latest), "v")
+	if lat == "" {
+		return ""
+	}
+	if width <= 0 || width >= 58 {
+		prefix := "  " + boldYellowStyle.Render("↑ ") + yellowStyle.Render("Update available: ")
+		if cur != "" {
+			prefix += dimStyle.Render("v" + cur + " → ")
+		}
+		return prefix + boldGreenStyle.Render("v"+lat) + dimStyle.Render(" — run ") + cyanStyle.Render("asksh update")
+	}
+	if width >= 44 {
+		return "  " + boldYellowStyle.Render("↑ ") + yellowStyle.Render("Update available: ") + boldGreenStyle.Render("v"+lat) + dimStyle.Render(" — ") + cyanStyle.Render("asksh update")
+	}
+	return "  " + boldYellowStyle.Render("↑ ") + boldGreenStyle.Render("v"+lat) + dimStyle.Render(" — ") + cyanStyle.Render("asksh update")
+}
+
 func indentLines(s, prefix string) string {
 	if s == "" {
 		return ""

@@ -69,6 +69,11 @@ func LogFile() string {
 	return filepath.Join(DataDir(), "asksh.log")
 }
 
+// UpdateCheckFile returns the path to the cached update check file.
+func UpdateCheckFile() string {
+	return filepath.Join(DataDir(), "update.json")
+}
+
 // ExpandPath expands leading ~ and environment variables ($VAR / ${VAR}) in raw.
 func ExpandPath(raw string) string {
 	if raw == "" {
