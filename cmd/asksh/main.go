@@ -38,7 +38,7 @@ import (
 	"github.com/rselbach/asksh/internal/updater"
 )
 
-var version = "1.0.0"
+var version = "1.1.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
