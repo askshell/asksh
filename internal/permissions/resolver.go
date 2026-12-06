@@ -40,15 +40,20 @@ const (
 	ToolShell        ToolKind = "Shell"
 	ToolShellHistory ToolKind = "ShellHistory"
 	ToolLoadSkill    ToolKind = "LoadSkill"
+	ToolCommandHelp  ToolKind = "CommandHelp"
+	ToolMCP          ToolKind = "MCP"
 )
 
 // Request describes a client tool invocation to check against permission rules.
 type Request struct {
-	Kind       ToolKind
-	FilePath   string // for Read / Write
-	Command    string // for Shell
-	TargetDir  string // directory whose permission hierarchy applies
-	HasDynamic bool   // for LoadSkill: true if skill embeds shell commands
+	Kind            ToolKind
+	FilePath        string // for Read / Write
+	Command         string // for Shell
+	CommandHelpName string // for CommandHelp
+	MCPServer       string // for MCP
+	MCPTool         string // for MCP
+	TargetDir       string // directory whose permission hierarchy applies
+	HasDynamic      bool   // for LoadSkill: true if skill embeds shell commands
 }
 
 type ruleSection struct {
@@ -242,9 +247,57 @@ func matchesRule(req Request, rule Rule, prefixBare bool) bool {
 	case ToolLoadSkill:
 		return rule.Tool == string(ToolLoadSkill)
 
+	case ToolCommandHelp:
+		if rule.Tool != string(ToolCommandHelp) {
+			return false
+		}
+		if !rule.HasScope || strings.TrimSpace(rule.Scope) == "*" {
+			return true
+		}
+		return matchScopePattern(rule.Scope, req.CommandHelpName)
+
+	case ToolMCP:
+		if rule.Tool != string(ToolMCP) {
+			return false
+		}
+		if !rule.HasScope || strings.TrimSpace(rule.Scope) == "*" {
+			return true
+		}
+		return mcpMatchesScope(req.MCPServer, req.MCPTool, rule.Scope)
+
 	default:
 		return false
 	}
+}
+
+func matchScopePattern(pattern, value string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if pattern == "*" {
+		return true
+	}
+	if value == "" {
+		return false
+	}
+	if globSimple(pattern, value) {
+		return true
+	}
+	ok, err := doublestar.Match(pattern, value)
+	return err == nil && ok
+}
+
+func mcpMatchesScope(server, tool, scope string) bool {
+	scope = strings.TrimSpace(scope)
+	if scope == "" || server == "" {
+		return false
+	}
+	srvPat, toolPat, hasSlash := strings.Cut(scope, "/")
+	if !hasSlash {
+		return matchScopePattern(scope, server)
+	}
+	return matchScopePattern(srvPat, server) && matchScopePattern(toolPat, tool)
 }
 
 func allCoveredBy(req Request, allowRules []Rule) bool {
