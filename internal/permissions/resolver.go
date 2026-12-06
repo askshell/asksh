@@ -54,7 +54,9 @@ type Request struct {
 	MCPTool         string // for MCP
 	TargetDir       string // directory whose permission hierarchy applies
 	TargetEnv       string // target environment name (e.g. "prod", "staging")
+	WorkingDir      string // working directory for default workspace & preflight checks
 	HasDynamic      bool   // for LoadSkill: true if skill embeds shell commands
+	IsRemote        bool   // true when targeting a remote SSH/container target
 }
 
 type ruleSection struct {
@@ -82,7 +84,9 @@ type loadedFile struct {
 
 // Resolver evaluates tool permission requests against layered .asksh/permissions.toml files.
 type Resolver struct {
-	files []loadedFile
+	workingDir    string
+	workspaceRoot string
+	files         []loadedFile
 }
 
 // NewResolver walks upward from workingDir checking .asksh/permissions.toml and appends globalFile.
@@ -130,7 +134,11 @@ func NewResolver(workingDir, globalFile string) (*Resolver, error) {
 		}
 	}
 
-	return &Resolver{files: files}, nil
+	return &Resolver{
+		workingDir:    workingDir,
+		workspaceRoot: workspaceRootFor(workingDir),
+		files:         files,
+	}, nil
 }
 
 func loadRuleFile(path string) (loadedFile, bool, error) {
@@ -199,47 +207,62 @@ func loadRuleFile(path string) (loadedFile, bool, error) {
 	}, true, nil
 }
 
-// Check evaluates req using deepest-file-first and ask > deny > allow precedence.
+// Check evaluates req using deepest-file-first, ask > deny > allow precedence,
+// cross-file allow composition, AST preflight guardrails on broad shell rules,
+// and built-in safe defaults.
 func (r *Resolver) Check(req Request) Decision {
-	// Static skills without embedded commands load without asking unless explicitly denied/asked.
-	defaultDecision := Ask
-	if req.Kind == ToolLoadSkill && !req.HasDynamic {
-		defaultDecision = Allow
+	workDir := strings.TrimSpace(req.WorkingDir)
+	if workDir == "" && r != nil {
+		workDir = r.workingDir
+	}
+	var wsRoot string
+	if r != nil && strings.TrimSpace(req.WorkingDir) == "" {
+		wsRoot = r.workspaceRoot
+	} else {
+		wsRoot = workspaceRootFor(workDir)
 	}
 
 	if r == nil {
-		return defaultDecision
+		return defaultDecision(req, workDir, wsRoot)
 	}
 
 	env := strings.TrimSpace(req.TargetEnv)
+	var accumAllow []Rule
 	for _, f := range r.files {
 		if env != "" {
 			if tr, ok := f.targets[env]; ok {
-				if dec, matched := evalRuleSection(req, tr); matched {
+				if dec, decided := evalSection(req, tr, &accumAllow, workDir); decided {
 					return dec
 				}
 			}
 		}
-		if dec, matched := evalRuleSection(req, f.base); matched {
+		if dec, decided := evalSection(req, f.base, &accumAllow, workDir); decided {
 			return dec
 		}
 	}
 
-	return defaultDecision
+	if req.Kind == ToolShell && !req.IsRemote && len(accumAllow) > 0 {
+		if hybridShellAllowed(req.Command, accumAllow, workDir) {
+			return Allow
+		}
+	}
+
+	return defaultDecision(req, workDir, wsRoot)
 }
 
-func evalRuleSection(req Request, rules parsedRules) (Decision, bool) {
-	for _, rule := range rules.ask {
+func evalSection(req Request, sec parsedRules, accumAllow *[]Rule, workingDir string) (Decision, bool) {
+	for _, rule := range sec.ask {
 		if matchesRule(req, rule, true) {
 			return Ask, true
 		}
 	}
-	for _, rule := range rules.deny {
+	for _, rule := range sec.deny {
 		if matchesRule(req, rule, true) {
 			return Deny, true
 		}
 	}
-	if allCoveredBy(req, rules.allow) {
+	*accumAllow = append(*accumAllow, sec.allow...)
+	if allowCovered(req, *accumAllow, workingDir) {
 		return Allow, true
 	}
 	return Ask, false
@@ -341,7 +364,7 @@ func mcpMatchesScope(server, tool, scope string) bool {
 	return matchScopePattern(srvPat, server) && matchScopePattern(toolPat, tool)
 }
 
-func allCoveredBy(req Request, allowRules []Rule) bool {
+func allowCovered(req Request, allowRules []Rule, workingDir string) bool {
 	if req.Kind != ToolShell {
 		for _, rule := range allowRules {
 			if matchesRule(req, rule, false) {
@@ -351,35 +374,66 @@ func allCoveredBy(req Request, allowRules []Rule) bool {
 		return false
 	}
 
-	for _, rule := range allowRules {
+	parsed := ParseShellCommand(req.Command)
+	if !parsed.Opaque && len(parsed.Subcommands) > 0 && allSubcommandsMatchedBySpecific(parsed.Subcommands, allowRules) {
+		return true
+	}
+
+	if hasBroadShellRule(allowRules) {
+		return AnalyzeCommand(req.Command, workingDir).Level == RiskLow
+	}
+	return false
+}
+
+func hasBroadShellRule(rules []Rule) bool {
+	for _, rule := range rules {
 		if rule.Tool == string(ToolShell) && (!rule.HasScope || rule.Scope == "*") {
 			return true
 		}
 	}
+	return false
+}
 
-	parsed := ParseShellCommand(req.Command)
-	if parsed.Opaque || len(parsed.Subcommands) == 0 {
-		return false
-	}
-
-	for _, sub := range parsed.Subcommands {
-		covered := false
-		for _, rule := range allowRules {
-			if rule.Tool != string(ToolShell) {
-				continue
-			}
-			if !rule.HasScope || rule.Scope == "*" {
-				covered = true
-				break
-			}
-			if MatchShellPattern(sub.Redirected, rule.Scope, false) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+func allSubcommandsMatchedBySpecific(subcommands []Subcommand, allowRules []Rule) bool {
+	for _, sub := range subcommands {
+		if !subcommandMatchedBySpecific(sub, allowRules) {
 			return false
 		}
+	}
+	return true
+}
+
+func subcommandMatchedBySpecific(sub Subcommand, allowRules []Rule) bool {
+	for _, rule := range allowRules {
+		if rule.Tool != string(ToolShell) || !rule.HasScope || rule.Scope == "*" {
+			continue
+		}
+		if MatchShellPattern(sub.Redirected, rule.Scope, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func hybridShellAllowed(command string, allowRules []Rule, workingDir string) bool {
+	if strings.TrimSpace(command) == "" {
+		return false
+	}
+	parsed := ParseShellCommand(command)
+	if parsed.Opaque || len(parsed.Subcommands) == 0 || parsed.HasFileWriteRedir {
+		return false
+	}
+	if AnalyzeCommand(command, workingDir).Level != RiskLow {
+		return false
+	}
+	for _, sub := range parsed.Subcommands {
+		if subcommandMatchedBySpecific(sub, allowRules) {
+			continue
+		}
+		if isSafeReadOnlySubcommand(sub, workingDir) {
+			continue
+		}
+		return false
 	}
 	return true
 }

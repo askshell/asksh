@@ -288,10 +288,10 @@ func TestRunAutoDeniesPromptedToolsWithoutYoloAndAllowsWithYolo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
 			tmp := t.TempDir()
-			notePath := filepath.Join(tmp, "morning.txt")
-			r.NoError(os.WriteFile(notePath, []byte("Troy and Abed in the morning\n"), 0o600))
+			secretPath := filepath.Join(tmp, ".env")
+			r.NoError(os.WriteFile(secretPath, []byte("Troy and Abed in the morning\n"), 0o600))
 
-			// Empty permissions resolver defaults to Ask for Read.
+			// Sensitive files like .env default to Ask even inside a local workspace.
 			perms, err := permissions.NewResolver(tmp, "")
 			r.NoError(err)
 
@@ -307,7 +307,7 @@ func TestRunAutoDeniesPromptedToolsWithoutYoloAndAllowsWithYolo(t *testing.T) {
 
 				w.Header().Set("Content-Type", "text/event-stream")
 				if turn.Add(1) == 1 {
-					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"morning.txt\\\"}\"}}]}}]}\n\n")
+					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\".env\\\"}\"}}]}}]}\n\n")
 					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 					return
 				}
@@ -325,7 +325,7 @@ func TestRunAutoDeniesPromptedToolsWithoutYoloAndAllowsWithYolo(t *testing.T) {
 			}
 
 			res, err := Run(context.Background(), Options{
-				Prompt:      "read morning.txt",
+				Prompt:      "read .env",
 				WorkingDir:  tmp,
 				Yolo:        tc.yolo,
 				Config:      cfg,

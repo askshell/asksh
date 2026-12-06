@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,7 +97,7 @@ func TestHeadlessPermissionSelectionAndSlashNew(t *testing.T) {
 		Type: "function",
 		Function: llm.ToolCallFunction{
 			Name:      "read_file",
-			Arguments: `{"file_path":"README.md"}`,
+			Arguments: `{"file_path":".env"}`,
 		},
 	}})
 	m.fsm.OnStreamDone()
@@ -111,7 +112,7 @@ func TestHeadlessPermissionSelectionAndSlashNew(t *testing.T) {
 
 	// Denied tool resumes streaming to let the model respond.
 	r.Equal(agent.StateStreaming, m.fsm.State)
-	m.fsm.OnTextDelta("Okay, skipped reading README.md.")
+	m.fsm.OnTextDelta("Okay, skipped reading .env.")
 	m.fsm.OnStreamDone()
 	r.Equal(agent.StateIdle, m.fsm.State)
 
@@ -363,4 +364,40 @@ func TestTUISlashSaveRunbookRememberCostAndUsage(t *testing.T) {
 	r.True(ok)
 	r.Len(rb.Steps, 1)
 	r.Equal("go test ./...", rb.Steps[0].Command)
+}
+
+func TestRiskyShellPermissionPromptShowsPreflightAndRestrictsOptions(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	globalPerm := filepath.Join(t.TempDir(), "permissions.toml")
+	fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, globalPerm, nil, 0)
+	m := NewModel(fsm, Deps{})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.fsm.SubmitPrompt("clean paintball")
+	m.fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_risky",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name:      "execute_shell_command",
+			Arguments: `{"command":"sudo rm -rf ./paintball"}`,
+		},
+	}})
+	m.fsm.OnStreamDone()
+
+	r.Equal(agent.StateAwaitingPermission, m.fsm.State)
+	view := m.View().Content
+	r.Contains(view, "Permission required:")
+	r.Contains(view, "Preflight:")
+	r.Contains(view, "rm_recursive_force")
+	r.Contains(view, "Allow")
+	r.Contains(view, "Deny")
+	r.NotContains(view, "Always allow")
+
+	// Move down once to Deny (only Allow and Deny are offered) and confirm.
+	m.Update(keySpecial(tea.KeyDown))
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(agent.StateStreaming, m.fsm.State)
+	_, err := os.Stat(globalPerm)
+	r.True(os.IsNotExist(err))
 }

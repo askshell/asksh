@@ -507,7 +507,7 @@ func TestRunRunbooksMemoryAndStatsSubcommands(t *testing.T) {
 			{Name: "student", Required: true},
 		},
 		Steps: []runbook.StepDef{
-			{Title: "Say hello", Command: "echo hello {{student}}", Verify: "true"},
+			{Title: "Say hello", Command: "echo hello {{student}} | tee greeting.txt", Verify: "true"},
 		},
 	})
 	r.NoError(err)

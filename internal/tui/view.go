@@ -479,40 +479,8 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 			b.WriteString("\n  " + dimStyle.Render("└ ") + sc.DangerNotes)
 		}
 	}
-	if sc.Preflight != nil {
-		if len(sc.Preflight.Findings) > 0 {
-			b.WriteString("\n  " + dimStyle.Render("Preflight:"))
-			for _, f := range sc.Preflight.Findings {
-				badge := yellowStyle.Render("[" + string(f.Level) + "]")
-				if f.Level == permissions.RiskHigh {
-					badge = redStyle.Render("[" + string(f.Level) + "]")
-				}
-				line := badge + " " + f.Reason
-				if f.Rule != "" {
-					line = badge + " " + dimStyle.Render(f.Rule+":") + " " + f.Reason
-				}
-				b.WriteString("\n  " + dimStyle.Render("└ ") + line)
-			}
-		}
-		if len(sc.Preflight.ExpandedTargets) > 0 {
-			const maxTargetSample = 5
-			countLabel := fmt.Sprintf("%d", len(sc.Preflight.ExpandedTargets))
-			if sc.Preflight.TruncatedTargets {
-				countLabel += "+"
-			}
-			sampleCount := min(maxTargetSample, len(sc.Preflight.ExpandedTargets))
-			samples := make([]string, 0, sampleCount)
-			for _, p := range sc.Preflight.ExpandedTargets[:sampleCount] {
-				samples = append(samples, paths.DisplayFromHome(p))
-			}
-			targetLine := fmt.Sprintf("Targets (%s): %s", countLabel, strings.Join(samples, ", "))
-			if rem := len(sc.Preflight.ExpandedTargets) - sampleCount; rem > 0 {
-				targetLine += fmt.Sprintf(" (+%d more)", rem)
-			} else if sc.Preflight.TruncatedTargets {
-				targetLine += " (truncated)"
-			}
-			b.WriteString("\n  " + dimStyle.Render("└ "+targetLine))
-		}
+	if details := renderPreflightDetails(sc.Preflight, "  "); details != "" {
+		b.WriteString("\n" + details)
 	}
 	if lowConf {
 		label := "Medium"
@@ -532,7 +500,55 @@ type permOption struct {
 	choice agent.PermissionChoice
 }
 
+func renderPreflightDetails(report *permissions.PreflightReport, indent string) string {
+	if report == nil || (len(report.Findings) == 0 && len(report.ExpandedTargets) == 0) {
+		return ""
+	}
+	var lines []string
+	if len(report.Findings) > 0 {
+		lines = append(lines, indent+dimStyle.Render("Preflight:"))
+		for _, f := range report.Findings {
+			badge := yellowStyle.Render("[" + string(f.Level) + "]")
+			if f.Level == permissions.RiskHigh {
+				badge = redStyle.Render("[" + string(f.Level) + "]")
+			}
+			line := badge + " " + f.Reason
+			if f.Rule != "" {
+				line = badge + " " + dimStyle.Render(f.Rule+":") + " " + f.Reason
+			}
+			lines = append(lines, indent+dimStyle.Render("└ ")+line)
+		}
+	}
+	if len(report.ExpandedTargets) > 0 {
+		const maxTargetSample = 5
+		countLabel := fmt.Sprintf("%d", len(report.ExpandedTargets))
+		if report.TruncatedTargets {
+			countLabel += "+"
+		}
+		sampleCount := min(maxTargetSample, len(report.ExpandedTargets))
+		samples := make([]string, 0, sampleCount)
+		for _, p := range report.ExpandedTargets[:sampleCount] {
+			samples = append(samples, paths.DisplayFromHome(p))
+		}
+		targetLine := fmt.Sprintf("Targets (%s): %s", countLabel, strings.Join(samples, ", "))
+		if rem := len(report.ExpandedTargets) - sampleCount; rem > 0 {
+			targetLine += fmt.Sprintf(" (+%d more)", rem)
+		} else if report.TruncatedTargets {
+			targetLine += " (truncated)"
+		}
+		lines = append(lines, indent+dimStyle.Render("└ "+targetLine))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func permissionOptionsFor(tc agent.PendingToolCall, scope permissions.ProjectScope) []permOption {
+	if tc.PermReq.Kind == permissions.ToolShell && tc.Preflight != nil && tc.Preflight.Level != permissions.RiskLow {
+		return []permOption{
+			{label: "Allow", choice: agent.PermAllowOnce},
+			{label: "Deny", choice: agent.PermDeny},
+		}
+	}
+
 	if tc.Name == "edit_file" || tc.Name == "write_file" {
 		return []permOption{
 			{label: "Allow", choice: agent.PermAllowOnce},
@@ -562,6 +578,9 @@ func renderPermissionPrompt(tc agent.PendingToolCall, scope permissions.ProjectS
 	opts := permissionOptionsFor(tc, scope)
 	var b strings.Builder
 	b.WriteString(boldYellowStyle.Render("Permission required: ") + "Allow assistant to " + tc.Summary + "?\n")
+	if details := renderPreflightDetails(tc.Preflight, "  "); details != "" {
+		b.WriteString(details + "\n")
+	}
 	for i, opt := range opts {
 		if i == cursor {
 			b.WriteString(cyanStyle.Bold(true).Render("› "+opt.label) + "\n")

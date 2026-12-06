@@ -140,8 +140,8 @@ deny = ["Read(.env)"]
 			ID:   "c2",
 			Type: "function",
 			Function: llm.ToolCallFunction{
-				Name:      "shell_history",
-				Arguments: `{"query":"docker"}`,
+				Name:      "write_file",
+				Arguments: `{"file_path":"notes.txt","content":"Troy Barnes"}`,
 			},
 		},
 	})
@@ -533,22 +533,22 @@ deny = ["Read(.env)"]
 	fsm.OnToolCallsReady([]llm.ToolCall{
 		{ID: "r1", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"allowed.txt"}`}},
 		{ID: "r2", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":".env"}`}},
-		{ID: "h1", Type: "function", Function: llm.ToolCallFunction{Name: "shell_history", Arguments: `{"query":"dean"}`}},
+		{ID: "w1", Type: "function", Function: llm.ToolCallFunction{Name: "write_file", Arguments: `{"file_path":"dean.txt","content":"Craig Pelton"}`}},
 	})
 
-	// r1 batches first; r2 (Deny) and h1 (Ask) wait until r1 completes.
+	// r1 batches first; r2 (Deny) and w1 (Ask) wait until r1 completes.
 	effs := fsm.OnStreamDone()
 	r.Equal(StateRunningTools, fsm.State)
 	r.Len(effs, 1)
 	r.Equal(EffectExecuteTool, effs[0].Kind)
 	r.Equal("r1", effs[0].Tool.ID)
 
-	// Once r1 finishes, r2 is denied by rules and FSM prompts for h1.
+	// Once r1 finishes, r2 is denied by rules and FSM prompts for w1.
 	effAfterR1 := fsm.OnToolCompleted("r1", tools.Outcome{Content: "ok"})
 	r.Equal(StateAwaitingPermission, fsm.State)
 	cur, ok := fsm.CurrentPermissionTool()
 	r.True(ok)
-	r.Equal("h1", cur.ID)
+	r.Equal("w1", cur.ID)
 	r.Equal(ResultDeniedByRules, effAfterR1[1].Event.Content)
 }
 
@@ -908,4 +908,101 @@ deny = ["Read(README.md)"]
 	r.Len(effs, 1)
 	r.Equal("local", fsm.TargetURI)
 	r.Equal("", fsm.TargetEnv)
+}
+
+func TestResolvePermissionRuleScopingAndPreflight(t *testing.T) {
+	tmp := t.TempDir()
+	globalPerm := filepath.Join(t.TempDir(), "permissions.toml")
+	resolvedEnv := tools.ResolveToolPath(filepath.Join(tmp, ".env"))
+
+	tests := map[string]struct {
+		toolName     string
+		argsJSON     string
+		choice       PermissionChoice
+		wantSave     bool
+		wantPermFile string
+		wantRule     permissions.Rule
+		wantRisk     permissions.RiskLevel
+	}{
+		"project always allow on read saves unscoped Read": {
+			toolName:     "read_file",
+			argsJSON:     `{"file_path":".env"}`,
+			choice:       PermAlwaysAllowProject,
+			wantSave:     true,
+			wantPermFile: permissions.ProjectPermissionsFile(tmp),
+			wantRule:     permissions.Rule{Tool: "Read"},
+		},
+		"global always allow on read keeps resolved path scope": {
+			toolName:     "read_file",
+			argsJSON:     `{"file_path":".env"}`,
+			choice:       PermAlwaysAllowGlobal,
+			wantSave:     true,
+			wantPermFile: globalPerm,
+			wantRule:     permissions.Rule{Tool: "Read", Scope: resolvedEnv, HasScope: true},
+		},
+		"project always allow on low-risk shell saves unscoped Shell": {
+			toolName:     "execute_shell_command",
+			argsJSON:     `{"command":"git commit -m 'Troy Barnes'"}`,
+			choice:       PermAlwaysAllowProject,
+			wantSave:     true,
+			wantPermFile: permissions.ProjectPermissionsFile(tmp),
+			wantRule:     permissions.Rule{Tool: "Shell"},
+			wantRisk:     permissions.RiskLow,
+		},
+		"global always allow on low-risk shell saves unscoped Shell": {
+			toolName:     "execute_shell_command",
+			argsJSON:     `{"command":"git commit -m 'Abed Nadir' && go test ./..."}`,
+			choice:       PermAlwaysAllowGlobal,
+			wantSave:     true,
+			wantPermFile: globalPerm,
+			wantRule:     permissions.Rule{Tool: "Shell"},
+			wantRisk:     permissions.RiskLow,
+		},
+		"high-risk shell attaches preflight and refuses AlwaysAllow save": {
+			toolName: "execute_shell_command",
+			argsJSON: `{"command":"rm -rf ./paintball"}`,
+			choice:   PermAlwaysAllowGlobal,
+			wantSave: false,
+			wantRisk: permissions.RiskHigh,
+		},
+		"medium-risk shell attaches preflight and refuses Project AlwaysAllow save": {
+			toolName: "execute_shell_command",
+			argsJSON: `{"command":"sudo apt update"}`,
+			choice:   PermAlwaysAllowProject,
+			wantSave: false,
+			wantRisk: permissions.RiskMedium,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			fsm := NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, globalPerm, nil, 0)
+			fsm.SubmitPrompt("run tool")
+			fsm.OnToolCallsReady([]llm.ToolCall{{
+				ID:       "tc1",
+				Type:     "function",
+				Function: llm.ToolCallFunction{Name: tc.toolName, Arguments: tc.argsJSON},
+			}})
+			fsm.OnStreamDone()
+			r.Equal(StateAwaitingPermission, fsm.State)
+
+			cur, ok := fsm.CurrentPermissionTool()
+			r.True(ok)
+			if tc.wantRisk != "" {
+				r.NotNil(cur.Preflight)
+				r.Equal(tc.wantRisk, cur.Preflight.Level)
+			}
+
+			effs := fsm.ResolvePermission(tc.choice)
+			saveEff, saved := hasEffect(effs, EffectSavePermission)
+			r.Equal(tc.wantSave, saved)
+			if tc.wantSave {
+				r.Equal(tc.wantPermFile, saveEff.PermFile)
+				r.Equal(tc.wantRule, saveEff.PermRule)
+			}
+			_, executed := hasEffect(effs, EffectExecuteTool)
+			r.True(executed)
+		})
+	}
 }

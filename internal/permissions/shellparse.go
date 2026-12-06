@@ -15,8 +15,9 @@ type Subcommand struct {
 
 // ParsedCommand holds all subcommands extracted from a shell command string.
 type ParsedCommand struct {
-	Subcommands []Subcommand
-	Opaque      bool
+	Subcommands       []Subcommand
+	Opaque            bool
+	HasFileWriteRedir bool
 }
 
 // ParseShellCommand parses command using a Bash syntax parser and extracts every subcommand and redirection.
@@ -88,6 +89,9 @@ func collectStmtCommands(root syntax.Node, out *ParsedCommand) {
 			target, dyn := wordToText(r.Word)
 			if dyn {
 				out.Opaque = true
+			}
+			if isFileWriteRedir(r.Op, target) {
+				out.HasFileWriteRedir = true
 			}
 			if op != "" {
 				redirWords = append(redirWords, op)
@@ -263,4 +267,38 @@ func globSimple(pattern, s string) bool {
 		rest = rest[idx+len(parts[i]):]
 	}
 	return strings.HasSuffix(rest, parts[len(parts)-1])
+}
+
+func isFileWriteRedir(op syntax.RedirOperator, target string) bool {
+	switch op {
+	case syntax.RdrOut,
+		syntax.AppOut,
+		syntax.RdrInOut,
+		syntax.RdrClob,
+		syntax.AppClob,
+		syntax.RdrAll,
+		syntax.RdrAllClob,
+		syntax.AppAll,
+		syntax.AppAllClob:
+		return !isBenignDevice(target)
+	case syntax.DplOut:
+		if target == "" || target == "-" || isAllASCIIDigits(target) {
+			return false
+		}
+		return !isBenignDevice(target)
+	default:
+		return false
+	}
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
