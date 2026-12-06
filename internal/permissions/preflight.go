@@ -373,6 +373,17 @@ func (c *preflightCollector) analyzeWords(words []string, _ bool, depth int) {
 	case "docker":
 		c.analyzeDocker(words[1:])
 		return
+	case "curl", "wget", "xh", "http", "https":
+		c.analyzeNetworkClient(base, words[1:])
+		return
+	case "python", "python3", "ruby", "perl", "node", "bun", "deno", "php":
+		c.analyzeInterpreter(base, words[1:])
+		return
+	}
+
+	if strings.HasPrefix(base, "python3.") {
+		c.analyzeInterpreter(base, words[1:])
+		return
 	}
 
 	if base == "mkfs" || strings.HasPrefix(base, "mkfs.") {
@@ -388,7 +399,7 @@ func (c *preflightCollector) analyzeWords(words []string, _ bool, depth int) {
 func (c *preflightCollector) analyzeShellInvocation(shell string, args []string, depth int) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "-c" || arg == "-lc" || arg == "-ec" {
+		if arg == "-c" || arg == "-lc" || arg == "-ec" || arg == "-ic" || arg == "-lic" {
 			if i+1 < len(args) {
 				c.analyzeScript(args[i+1], depth+1)
 			}
@@ -676,6 +687,181 @@ func (c *preflightCollector) analyzeDocker(args []string) {
 			c.addFinding("docker_rm_force", "Force-removes Docker containers with docker rm -f", RiskHigh)
 			return
 		}
+	}
+}
+
+func (c *preflightCollector) analyzeNetworkClient(base string, args []string) {
+	switch base {
+	case "curl":
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return
+			}
+			if isCurlDataFlag(arg) {
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+				return
+			}
+			if arg == "-X" || arg == "--request" {
+				if i+1 < len(args) {
+					if !isReadOnlyHTTPMethod(args[i+1]) {
+						c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+						return
+					}
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--request=") {
+				if !isReadOnlyHTTPMethod(strings.TrimPrefix(arg, "--request=")) {
+					c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+					return
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-X") && len(arg) > 2 && !isReadOnlyHTTPMethod(arg[2:]) {
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+				return
+			}
+		}
+	case "wget":
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return
+			}
+			switch arg {
+			case "--post-data", "--post-file", "--body-data", "--body-file":
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+				return
+			case "--method":
+				if i+1 < len(args) {
+					if !isReadOnlyHTTPMethod(args[i+1]) {
+						c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+						return
+					}
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--post-data=") ||
+				strings.HasPrefix(arg, "--post-file=") ||
+				strings.HasPrefix(arg, "--body-data=") ||
+				strings.HasPrefix(arg, "--body-file=") {
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+				return
+			}
+			if strings.HasPrefix(arg, "--method=") && !isReadOnlyHTTPMethod(strings.TrimPrefix(arg, "--method=")) {
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+				return
+			}
+		}
+	case "xh", "http", "https":
+		for _, arg := range args {
+			if arg == "--" {
+				return
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			switch strings.ToUpper(arg) {
+			case "POST", "PUT", "DELETE", "PATCH":
+				c.addFinding("network_write", "Sends data or mutating HTTP request ("+base+")", RiskMedium)
+			}
+			return
+		}
+	}
+}
+
+func isCurlDataFlag(arg string) bool {
+	switch arg {
+	case "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+		"--json", "-F", "--form", "--form-string", "-T", "--upload-file":
+		return true
+	}
+	for _, prefix := range []string{
+		"--data=", "--data-raw=", "--data-binary=", "--data-urlencode=", "--data-ascii=",
+		"--json=", "--form=", "--form-string=", "--upload-file=",
+	} {
+		if strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(arg, "--") || len(arg) <= 2 {
+		return false
+	}
+	return strings.HasPrefix(arg, "-d") || strings.HasPrefix(arg, "-F") || strings.HasPrefix(arg, "-T")
+}
+
+func isReadOnlyHTTPMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "GET", "HEAD", "OPTIONS":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *preflightCollector) analyzeInterpreter(base string, args []string) {
+	isInline := false
+	switch {
+	case base == "python" || base == "python3" || strings.HasPrefix(base, "python3."):
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			if arg == "-c" || (strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--")) {
+				isInline = true
+				break
+			}
+		}
+	case base == "node" || base == "bun":
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			if arg == "-e" || arg == "-p" || arg == "--eval" || arg == "--print" ||
+				strings.HasPrefix(arg, "--eval=") || strings.HasPrefix(arg, "--print=") ||
+				((strings.HasPrefix(arg, "-e") || strings.HasPrefix(arg, "-p")) && !strings.HasPrefix(arg, "--")) {
+				isInline = true
+				break
+			}
+		}
+	case base == "deno":
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			isInline = arg == "eval"
+			break
+		}
+	case base == "ruby" || base == "perl":
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			if arg == "-e" || arg == "-E" ||
+				((strings.HasPrefix(arg, "-e") || strings.HasPrefix(arg, "-E")) && !strings.HasPrefix(arg, "--")) {
+				isInline = true
+				break
+			}
+		}
+	case base == "php":
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			if arg == "-r" || (strings.HasPrefix(arg, "-r") && !strings.HasPrefix(arg, "--")) {
+				isInline = true
+				break
+			}
+		}
+	}
+	if isInline {
+		c.addFinding("inline_interpreter", "Executes inline code via "+base, RiskMedium)
 	}
 }
 

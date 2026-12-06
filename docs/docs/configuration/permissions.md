@@ -40,7 +40,7 @@ deny = ["Write(*)"]
 - When `--target ...?env=<env>` or `/target ...?env=<env>` is active, `[targets.<env>]` is evaluated **before** `[permissions]` in the same file.
 - Within a section, precedence is **`ask > deny > allow`**.
 - `allow` rules accumulate across layers unless a shallower layer's `ask` or `deny` rule matches first.
-- Broad `Shell` or `Shell(*)` allow rules only auto-allow `low`-risk commands; commands flagged as `medium` or `high` risk by AST preflight still prompt (unless `--yolo` or a targeted `Shell(<pattern>)` rule matches).
+- Broad `Shell` or `Shell(*)` allow rules only auto-allow `low`-risk commands; commands flagged as `medium` or `high` risk by AST preflight, or rated `high` by the model's `danger` field, still prompt (unless `--yolo` or a targeted `Shell(<pattern>)` rule matches).
 
 ## Built-in safe defaults
 
@@ -49,6 +49,7 @@ When no rule in `permissions.toml` matches:
 - **`CommandHelp`**, **`ShellHistory`**, and static **`LoadSkill`** (without embedded shell commands) default to `Allow`.
 - **`Read`** (`read_file`, `grep_files`, `glob_files`) defaults to `Allow` inside the local workspace (VCS root or working directory, never `$HOME` itself), excluding system paths, critical dotfiles, `.env*`, credential/secret files, key/certificate files, and symlinks pointing outside the workspace.
 - **`Shell`** defaults to `Allow` for curated read-only commands and pipelines without file-writing redirections, opaque syntax, or sensitive file arguments (such as `ls`, `cat`, `head`, `tail`, `rg`, `find` without `-exec`/`-delete`, read-only `git`/`jj`/`docker`/`kubectl` subcommands, `go version`/`env`/`list`/`doc`/`vet`, and `cargo metadata`/`tree`/`version`).
+- **LLM risk auto-approval (`auto_approve_risk`)**: By default (`auto_approve_risk = "low"` in `config.toml`), unconfigured local `execute_shell_command` calls rated `danger = "low"` by the model also run without prompting, subject to hard safety floors: explicit `ask`/`deny` rules always win, missing or invalid `danger` fails closed, remote targets (`--target` / `/target`) never auto-approve, file-writing redirections and sensitive path arguments still prompt, and any `medium` or `high` AST preflight finding forces a prompt. Set `auto_approve_risk = "none"` (or `ASKSH_AUTO_APPROVE_RISK=none`) to rely solely on deterministic rules and built-in read-only defaults.
 - **`Write`**, **`MCP`**, dynamic **`LoadSkill`**, reads outside the workspace or on sensitive paths, remote targets (`--target` / `/target`), and all other **`Shell`** commands default to `Ask`.
 
 Explicit `ask` and `deny` rules always override these defaults.
@@ -59,7 +60,7 @@ When you choose an "Always allow" option in the TUI permission prompt:
 
 - **Always allow in this workspace / directory** writes an unscoped tool rule (for example `"Read"`, `"Write"`, or `"Shell"`) to `<root>/.asksh/permissions.toml`.
 - **Always allow** (global) writes an unscoped rule for `Shell`, `ShellHistory`, `CommandHelp`, and `LoadSkill`, and a path- or tool-scoped rule for `Read`, `Write`, and `MCP`.
-- Shell commands flagged as `medium` or `high` risk by AST preflight show their preflight findings in the prompt and only offer **Allow** (once) and **Deny**.
+- Shell commands flagged as `medium` or `high` risk by AST preflight, or rated `high` by the model's `danger` field, show their risk findings in the prompt and only offer **Allow** (once) and **Deny**.
 
 ## Rule syntax
 
@@ -91,4 +92,4 @@ There are no separate `Grep`, `Glob`, or `Edit` rule kinds; use `Read` and `Writ
 Detected risk findings raise the command's risk level:
 
 - **High risk**: `eval`, `mkfs` / `mkfs.*`, downloader (`curl`, `wget`, `fetch`, `xh`, `http`, `https`) piped or process-substituted into a shell, `rm -rf`, `rm -r`, `rm` / `rm -f` on critical paths (`/`, `/*`, `~`, `$HOME`, `*`, `.`, `..`, system directories, or critical dotfiles), `dd of=/dev/...`, recursive `chmod 777` or `chmod 777` on critical paths, `git reset --hard`, `git clean` with `-f` and `-d`/`-x`/`-X`, `git push -f` / `--force` / `+ref`, `kubectl delete` (unless `--dry-run`), `docker system prune`, `docker rm -f`, and redirection overwrites to system paths or critical dotfiles (`.bashrc`, `.zshrc`, `.profile`, `.env`, `.netrc`, `.gitconfig`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.asksh`, and related shell rc files).
-- **Medium risk**: `sudo`, opaque or unparseable commands, non-downloader pipe to shell, `rm -f` outside `/tmp/` and `/var/tmp/`, `dd` writing to a non-device path, non-critical `chmod 777`, `git clean -f`, `git push --force-with-lease`, and redirection overwrites to non-critical dotfiles.
+- **Medium risk**: `sudo`, opaque or unparseable commands, non-downloader pipe to shell, mutating or data-sending HTTP requests (`network_write` via `curl`, `wget`, `xh`, `http`, `https`), inline code execution (`inline_interpreter` via `python -c`, `node -e`, `bun -e`, `deno eval`, `ruby -e`, `perl -e`, `php -r`), `rm -f` outside `/tmp/` and `/var/tmp/`, `dd` writing to a non-device path, non-critical `chmod 777`, `git clean -f`, `git push --force-with-lease`, and redirection overwrites to non-critical dotfiles.

@@ -13,6 +13,7 @@
 | `tier` | `string` | `""` | Optional metadata tier (`"fast"` or `"strong"`) |
 | `session_continue` | `string` | `"1h"` | Window to resume a session in the same repo/directory (`"1h"`, bare number as minutes such as `"60"`, or `"0"` to disable) |
 | `yolo` | `bool` | `false` | Auto-approve tool calls and allow high-danger `-x` execution |
+| `auto_approve_risk` | `string` | `"low"` | Auto-approve unconfigured local shell calls rated `"low"` risk by both the model and AST preflight (`"low"` or `"none"`, overridable via `ASKSH_AUTO_APPROVE_RISK`) |
 | `history_file` | `string` | `""` | Override shell history file path (`~` and `$VAR` expanded) |
 
 If `history_file` is unset, `asksh` checks `$HISTFILE`, then `~/.zsh_history`, `~/.bash_history`, and `$XDG_DATA_HOME/fish/fish_history` (or `~/.local/share/fish/fish_history`) ordered by your detected shell.

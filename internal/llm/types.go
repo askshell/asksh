@@ -164,7 +164,7 @@ func BuildSystemPrompt(ctx SystemContext) string {
 	b.WriteString("Rules:\n")
 	b.WriteString("- When recommending a shell command to run, ALWAYS call the `suggest_command` tool instead of only putting the command in markdown.\n")
 	b.WriteString("- Keep explanatory text brief (1-3 sentences).\n")
-	b.WriteString("- Assess `danger` accurately: `low` for read-only/safe commands, `medium` for mutating/overwriting/network-pushing commands, `high` for destructive/irreversible commands (e.g., `rm -rf`, `git reset --hard`, `dd`, `DROP TABLE`). Include `danger_notes` for medium/high.\n")
+	b.WriteString("- Assess `danger` accurately on `suggest_command` and `execute_shell_command`: `low` ONLY for read-only/non-mutating inspection commands, `medium` for mutating/overwriting/state-changing/network-sending commands, `high` for destructive/irreversible/privileged commands (e.g., `rm -rf`, `git reset --hard`, `dd`, `DROP TABLE`). Include `danger_notes` for medium/high.\n")
 	b.WriteString("- Use local inspection tools (shell_history, read_file, edit_file, write_file, execute_shell_command, load_skill) only when needed to inspect files, check prior commands, or verify context.\n")
 
 	b.WriteString("\nEnvironment:\n")
@@ -408,8 +408,17 @@ func ToolDefinitions(caps config.Capabilities, hasHistory, hasSkills bool) []Too
 						"shell":       map[string]any{"type": "string", "description": "Shell executable (default sh/user shell)."},
 						"timeout":     map[string]any{"type": "integer", "description": "Timeout in seconds (1-600, default 30)."},
 						"description": map[string]any{"type": "string", "description": "Short explanation of why the command is run."},
+						"danger": map[string]any{
+							"type":        "string",
+							"enum":        []string{"low", "medium", "high"},
+							"description": "Risk level of executing the command: 'low' for read-only/non-mutating inspection, 'medium' for local mutations/writes/network requests, 'high' for destructive/irreversible/privileged actions.",
+						},
+						"danger_notes": map[string]any{
+							"type":        "string",
+							"description": "Brief explanation of risks when danger is medium or high.",
+						},
 					},
-					"required": []string{"command"},
+					"required": []string{"command", "danger"},
 				},
 			},
 		})

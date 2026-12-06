@@ -268,6 +268,46 @@ func TestAnalyzeCommandRiskPatterns(t *testing.T) {
 			wantLevel: RiskMedium,
 			wantRules: []string{"redirect_overwrite_dotfile"},
 		},
+		"curl_post_data": {
+			cmd:       `curl -X POST https://greendale.edu/api -d '{"a":1}'`,
+			wantLevel: RiskMedium,
+			wantRules: []string{"network_write"},
+		},
+		"curl_form_upload": {
+			cmd:       "curl -F file=@notes.txt https://greendale.edu/upload",
+			wantLevel: RiskMedium,
+			wantRules: []string{"network_write"},
+		},
+		"wget_post_data": {
+			cmd:       "wget --post-data='x=1' https://greendale.edu/api",
+			wantLevel: RiskMedium,
+			wantRules: []string{"network_write"},
+		},
+		"xh_post": {
+			cmd:       "xh POST https://greendale.edu/api",
+			wantLevel: RiskMedium,
+			wantRules: []string{"network_write"},
+		},
+		"python3_inline": {
+			cmd:       `python3 -c "print('Troy')"`,
+			wantLevel: RiskMedium,
+			wantRules: []string{"inline_interpreter"},
+		},
+		"node_inline": {
+			cmd:       `node -e "console.log('Abed')"`,
+			wantLevel: RiskMedium,
+			wantRules: []string{"inline_interpreter"},
+		},
+		"ruby_inline": {
+			cmd:       `ruby -e "puts 1"`,
+			wantLevel: RiskMedium,
+			wantRules: []string{"inline_interpreter"},
+		},
+		"zsh_ic_rm_rf": {
+			cmd:       `zsh -ic "rm -rf ./paintball"`,
+			wantLevel: RiskHigh,
+			wantRules: []string{"rm_recursive_force"},
+		},
 	}
 
 	tmp := t.TempDir()

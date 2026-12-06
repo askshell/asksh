@@ -56,11 +56,13 @@ type PendingToolCall struct {
 	Name       string
 	ArgsJSON   string
 	ReadOnly   bool
-	PermReq    permissions.Request
-	Rule       permissions.Rule
-	Summary    string
-	Preflight  *permissions.PreflightReport
-	Done       bool
+	PermReq     permissions.Request
+	Rule        permissions.Rule
+	Summary     string
+	Danger      string
+	DangerNotes string
+	Preflight   *permissions.PreflightReport
+	Done        bool
 	Outcome    tools.Outcome
 	ShellLines []string
 }
@@ -1059,8 +1061,19 @@ func (f *FSM) advanceToolQueue() []Effect {
 	return append(effects, Effect{Kind: EffectStartStream})
 }
 
+// RestrictsAlwaysAllow reports whether the permission prompt should omit "Always allow" options.
+func (tc PendingToolCall) RestrictsAlwaysAllow() bool {
+	if tc.PermReq.Kind != permissions.ToolShell {
+		return false
+	}
+	if tc.Preflight != nil && tc.Preflight.Level != permissions.RiskLow {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(tc.Danger), string(permissions.RiskHigh))
+}
+
 func ruleForSave(tc PendingToolCall, projectScoped bool) (permissions.Rule, bool) {
-	if tc.PermReq.Kind == permissions.ToolShell && tc.Preflight != nil && tc.Preflight.Level != permissions.RiskLow {
+	if tc.RestrictsAlwaysAllow() {
 		return permissions.Rule{}, false
 	}
 	switch tc.PermReq.Kind {
@@ -1095,12 +1108,16 @@ func (f *FSM) checkPermission(tc PendingToolCall) permissions.Decision {
 	if !req.IsRemote {
 		req.IsRemote = f.ActiveTargetURI() != string(target.KindLocal)
 	}
+	if req.AutoApproveRisk == "" {
+		req.AutoApproveRisk = f.Config.EffectiveAutoApproveRisk()
+	}
 	return f.Permissions.Check(req)
 }
 
 func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 	reg := f.ToolRegistry()
 	isRemote := f.ActiveTargetURI() != string(target.KindLocal)
+	autoApproveRisk := f.Config.EffectiveAutoApproveRisk()
 	req, rule, summary, ok := reg.PermissionFor(tc.Function.Name, tc.Function.Arguments, f.WorkingDir)
 	if !ok {
 		return PendingToolCall{
@@ -1108,9 +1125,10 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			Name:     tc.Function.Name,
 			ArgsJSON: tc.Function.Arguments,
 			PermReq: permissions.Request{
-				TargetEnv:  f.TargetEnv,
-				WorkingDir: f.WorkingDir,
-				IsRemote:   isRemote,
+				TargetEnv:       f.TargetEnv,
+				WorkingDir:      f.WorkingDir,
+				IsRemote:        isRemote,
+				AutoApproveRisk: autoApproveRisk,
 			},
 			Rule:    permissions.Rule{Tool: tc.Function.Name},
 			Summary: tc.Function.Name,
@@ -1119,6 +1137,7 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 	req.TargetEnv = f.TargetEnv
 	req.WorkingDir = f.WorkingDir
 	req.IsRemote = isRemote
+	req.AutoApproveRisk = autoApproveRisk
 	if req.Kind == permissions.ToolLoadSkill && f.Skills != nil {
 		var args struct {
 			Name string `json:"name"`
@@ -1129,18 +1148,33 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 		}
 	}
 	var preflight *permissions.PreflightReport
-	if req.Kind == permissions.ToolShell && strings.TrimSpace(req.Command) != "" {
-		report := permissions.AnalyzeCommand(req.Command, f.WorkingDir)
-		preflight = &report
+	var danger, dangerNotes string
+	if req.Kind == permissions.ToolShell {
+		var shellArgs struct {
+			Danger      string `json:"danger"`
+			DangerNotes string `json:"danger_notes"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &shellArgs)
+		danger = strings.ToLower(strings.TrimSpace(shellArgs.Danger))
+		dangerNotes = strings.TrimSpace(shellArgs.DangerNotes)
+		if req.LLMDanger == "" {
+			req.LLMDanger = danger
+		}
+		if strings.TrimSpace(req.Command) != "" {
+			report := permissions.AnalyzeCommand(req.Command, f.WorkingDir)
+			preflight = &report
+		}
 	}
 	return PendingToolCall{
-		ID:        tc.ID,
-		Name:      tc.Function.Name,
-		ArgsJSON:  tc.Function.Arguments,
-		ReadOnly:  reg.IsReadOnly(tc.Function.Name),
-		PermReq:   req,
-		Rule:      rule,
-		Summary:   summary,
-		Preflight: preflight,
+		ID:          tc.ID,
+		Name:        tc.Function.Name,
+		ArgsJSON:    tc.Function.Arguments,
+		ReadOnly:    reg.IsReadOnly(tc.Function.Name),
+		PermReq:     req,
+		Rule:        rule,
+		Summary:     summary,
+		Danger:      danger,
+		DangerNotes: dangerNotes,
+		Preflight:   preflight,
 	}
 }

@@ -3,7 +3,7 @@
 #
 # Environment overrides:
 #   ASKSH_BASE_URL, ASKSH_API_KEY, ASKSH_MODEL, ASKSH_YOLO,
-#   ASKSH_SESSION_CONTINUE, ASKSH_HISTORY_FILE
+#   ASKSH_AUTO_APPROVE_RISK, ASKSH_SESSION_CONTINUE, ASKSH_HISTORY_FILE
 
 # Provider endpoint base URL (OpenAI-compatible, Anthropic, or Gemini).
 # Examples:
@@ -31,6 +31,9 @@ session_continue = "1h"
 
 # Skip permission prompts for tool calls (use with caution).
 # yolo = false
+
+# Auto-approve unconfigured local shell calls rated low risk by both the model and AST preflight ("low" or "none").
+# auto_approve_risk = "low"
 
 # Optional override for native shell history file.
 # history_file = "~/.zsh_history"

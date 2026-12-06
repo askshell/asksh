@@ -1006,3 +1006,98 @@ func TestResolvePermissionRuleScopingAndPreflight(t *testing.T) {
 		})
 	}
 }
+
+func TestFSMLLMAutoApproveAndDangerEscalation(t *testing.T) {
+	t.Run("auto-approves low-risk non-curated shell when auto_approve_risk is low", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		fsm := NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, "", nil, 0)
+		fsm.SubmitPrompt("query db")
+		fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:       "tc_low",
+			Type:     "function",
+			Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"sqlite3 app.db \"select 1\"","danger":"low"}`},
+		}})
+		effs := fsm.OnStreamDone()
+		r.Equal(StateRunningTools, fsm.State)
+		execEff, ok := hasEffect(effs, EffectExecuteTool)
+		r.True(ok)
+		r.Equal("tc_low", execEff.Tool.ID)
+	})
+
+	t.Run("prompts for non-curated shell when auto_approve_risk is none", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		fsm := NewFSM(&config.Config{Model: "m", AutoApproveRisk: config.AutoApproveRiskNone}, nil, nil, tmp, tmp, "", nil, 0)
+		fsm.SubmitPrompt("query db")
+		fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:       "tc_none",
+			Type:     "function",
+			Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"sqlite3 app.db \"select 1\"","danger":"low"}`},
+		}})
+		fsm.OnStreamDone()
+		r.Equal(StateAwaitingPermission, fsm.State)
+	})
+
+	t.Run("llm high danger escalates broad Shell allow and blocks AlwaysAllow save", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		permDir := filepath.Join(tmp, ".asksh")
+		r.NoError(os.MkdirAll(permDir, 0o755))
+		r.NoError(os.WriteFile(filepath.Join(permDir, "permissions.toml"), []byte("[permissions]\nallow = [\"Shell\"]\n"), 0o600))
+		perms, err := permissions.NewResolver(tmp, "")
+		r.NoError(err)
+
+		globalPerm := filepath.Join(t.TempDir(), "permissions.toml")
+		fsm := NewFSM(&config.Config{Model: "m"}, perms, nil, tmp, tmp, globalPerm, nil, 0)
+		fsm.SubmitPrompt("drop table")
+		fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:   "tc_high",
+			Type: "function",
+			Function: llm.ToolCallFunction{
+				Name:      "execute_shell_command",
+				Arguments: `{"command":"psql -c \"DROP TABLE users\"","danger":"high","danger_notes":"Drops the users table irreversibly"}`,
+			},
+		}})
+		fsm.OnStreamDone()
+		r.Equal(StateAwaitingPermission, fsm.State)
+
+		cur, ok := fsm.CurrentPermissionTool()
+		r.True(ok)
+		r.Equal("high", cur.Danger)
+		r.Equal("Drops the users table irreversibly", cur.DangerNotes)
+		r.True(cur.RestrictsAlwaysAllow())
+
+		effs := fsm.ResolvePermission(PermAlwaysAllowGlobal)
+		_, saved := hasEffect(effs, EffectSavePermission)
+		r.False(saved)
+	})
+
+	t.Run("llm medium with low AST risk still allows saving unscoped Shell", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		globalPerm := filepath.Join(t.TempDir(), "permissions.toml")
+		fsm := NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, globalPerm, nil, 0)
+		fsm.SubmitPrompt("commit")
+		fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:   "tc_med",
+			Type: "function",
+			Function: llm.ToolCallFunction{
+				Name:      "execute_shell_command",
+				Arguments: `{"command":"git commit -m 'Troy Barnes'","danger":"medium","danger_notes":"Creates a git commit"}`,
+			},
+		}})
+		fsm.OnStreamDone()
+		r.Equal(StateAwaitingPermission, fsm.State)
+
+		cur, ok := fsm.CurrentPermissionTool()
+		r.True(ok)
+		r.Equal("medium", cur.Danger)
+		r.False(cur.RestrictsAlwaysAllow())
+
+		effs := fsm.ResolvePermission(PermAlwaysAllowGlobal)
+		saveEff, saved := hasEffect(effs, EffectSavePermission)
+		r.True(saved)
+		r.Equal(permissions.Rule{Tool: "Shell"}, saveEff.PermRule)
+	})
+}

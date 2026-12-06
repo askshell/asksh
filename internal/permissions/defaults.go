@@ -136,13 +136,48 @@ func defaultDecision(req Request, workingDir, workspaceRoot string) Decision {
 		}
 		return Ask
 	case ToolShell:
-		if !req.IsRemote && isDefaultSafeShellCommand(req.Command, workingDir) {
+		if req.IsRemote {
+			return Ask
+		}
+		if isDefaultSafeShellCommand(req.Command, workingDir) {
+			if !isHighLLMDanger(req.LLMDanger) {
+				return Allow
+			}
+			return Ask
+		}
+		if isAutoApprovedByLLMRisk(req, workingDir) {
 			return Allow
 		}
 		return Ask
 	default:
 		return Ask
 	}
+}
+
+func isAutoApprovedByLLMRisk(req Request, workingDir string) bool {
+	if !strings.EqualFold(strings.TrimSpace(req.AutoApproveRisk), "low") {
+		return false
+	}
+	llmLevel, ok := parseLLMDanger(req.LLMDanger)
+	if !ok || llmLevel != RiskLow {
+		return false
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		return false
+	}
+	parsed := ParseShellCommand(req.Command)
+	if parsed.Opaque || len(parsed.Subcommands) == 0 || parsed.HasFileWriteRedir {
+		return false
+	}
+	if AnalyzeCommand(req.Command, workingDir).Level != RiskLow {
+		return false
+	}
+	for _, sub := range parsed.Subcommands {
+		if len(sub.Redirected) > 1 && hasSensitivePathArg(sub.Redirected[1:], workingDir) {
+			return false
+		}
+	}
+	return true
 }
 
 func isDefaultSafeShellCommand(command, workingDir string) bool {

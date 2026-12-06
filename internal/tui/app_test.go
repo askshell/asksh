@@ -401,3 +401,57 @@ func TestRiskyShellPermissionPromptShowsPreflightAndRestrictsOptions(t *testing.
 	_, err := os.Stat(globalPerm)
 	r.True(os.IsNotExist(err))
 }
+
+func TestLLMDangerPromptRenderingAndOptions(t *testing.T) {
+	t.Run("llm high danger renders Danger High and hides Always allow", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, filepath.Join(t.TempDir(), "permissions.toml"), nil, 0)
+		m := NewModel(fsm, Deps{})
+		m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+		m.fsm.SubmitPrompt("drop")
+		m.fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:   "call_high",
+			Type: "function",
+			Function: llm.ToolCallFunction{
+				Name:      "execute_shell_command",
+				Arguments: `{"command":"psql -c \"DROP TABLE users\"","danger":"high","danger_notes":"Deletes production user rows"}`,
+			},
+		}})
+		m.fsm.OnStreamDone()
+
+		r.Equal(agent.StateAwaitingPermission, m.fsm.State)
+		view := m.View().Content
+		r.Contains(view, "Danger:")
+		r.Contains(view, "High")
+		r.Contains(view, "Deletes production user rows")
+		r.NotContains(view, "Always allow")
+	})
+
+	t.Run("llm medium with low AST risk renders Danger Medium and keeps Always allow", func(t *testing.T) {
+		r := require.New(t)
+		tmp := t.TempDir()
+		fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, tmp, filepath.Join(t.TempDir(), "permissions.toml"), nil, 0)
+		m := NewModel(fsm, Deps{})
+		m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+		m.fsm.SubmitPrompt("commit")
+		m.fsm.OnToolCallsReady([]llm.ToolCall{{
+			ID:   "call_med",
+			Type: "function",
+			Function: llm.ToolCallFunction{
+				Name:      "execute_shell_command",
+				Arguments: `{"command":"git commit -m 'Troy Barnes'","danger":"medium","danger_notes":"Creates a local commit"}`,
+			},
+		}})
+		m.fsm.OnStreamDone()
+
+		r.Equal(agent.StateAwaitingPermission, m.fsm.State)
+		view := m.View().Content
+		r.Contains(view, "Danger:")
+		r.Contains(view, "Medium")
+		r.Contains(view, "Creates a local commit")
+		r.Contains(view, "Always allow")
+	})
+}

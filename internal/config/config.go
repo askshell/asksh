@@ -18,7 +18,14 @@ import (
 	"github.com/rselbach/asksh/internal/paths"
 )
 
-const defaultSessionContinue = "1h"
+const (
+	defaultSessionContinue = "1h"
+
+	// AutoApproveRiskNone disables LLM-risk auto-approval so only explicit rules and safe read-only defaults apply.
+	AutoApproveRiskNone = "none"
+	// AutoApproveRiskLow auto-approves unconfigured local shell calls rated low risk by both the model and AST preflight.
+	AutoApproveRiskLow = "low"
+)
 
 // CommandSpec describes a subprocess command that outputs a secret on stdout.
 type CommandSpec struct {
@@ -202,6 +209,7 @@ type Config struct {
 	Body            map[string]any    `toml:"body"`
 	SessionContinue string            `toml:"session_continue"`
 	Yolo            bool              `toml:"yolo"`
+	AutoApproveRisk string            `toml:"auto_approve_risk"`
 	HistoryFile     string            `toml:"history_file"`
 	Capabilities    Capabilities      `toml:"capabilities"`
 	Opening         Opening           `toml:"opening"`
@@ -246,7 +254,28 @@ func Load(path string) (*Config, error) {
 	}
 
 	applyEnvOverrides(cfg)
+	if raw := strings.ToLower(strings.TrimSpace(cfg.AutoApproveRisk)); raw != "" {
+		switch raw {
+		case AutoApproveRiskNone, AutoApproveRiskLow:
+			cfg.AutoApproveRisk = raw
+		default:
+			return nil, fmt.Errorf("invalid auto_approve_risk %q: must be %q or %q", cfg.AutoApproveRisk, AutoApproveRiskNone, AutoApproveRiskLow)
+		}
+	}
 	return cfg, nil
+}
+
+// EffectiveAutoApproveRisk returns the configured LLM risk auto-approve threshold ("low" by default, "none" to disable).
+func (c *Config) EffectiveAutoApproveRisk() string {
+	if c == nil {
+		return AutoApproveRiskLow
+	}
+	switch strings.ToLower(strings.TrimSpace(c.AutoApproveRisk)) {
+	case "", AutoApproveRiskLow:
+		return AutoApproveRiskLow
+	default:
+		return AutoApproveRiskNone
+	}
 }
 
 func applyEnvOverrides(cfg *Config) {
@@ -261,6 +290,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v, ok := parseEnvBool("ASKSH_YOLO"); ok {
 		cfg.Yolo = v
+	}
+	if v := os.Getenv("ASKSH_AUTO_APPROVE_RISK"); v != "" {
+		cfg.AutoApproveRisk = v
 	}
 	if v := os.Getenv("ASKSH_SESSION_CONTINUE"); v != "" {
 		cfg.SessionContinue = v

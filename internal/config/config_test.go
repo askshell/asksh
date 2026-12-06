@@ -20,6 +20,7 @@ func TestLoadDefaultsWhenMissing(t *testing.T) {
 	r.True(cfg.Capabilities.CommandExecution())
 	r.True(cfg.Opening.ShouldSendCWD())
 	r.False(cfg.Opening.ShouldSendLastCommand())
+	r.Equal(AutoApproveRiskLow, cfg.EffectiveAutoApproveRisk())
 }
 
 func TestSecretSourceResolve(t *testing.T) {
@@ -285,4 +286,54 @@ Authorization = "Bearer taco-tuesday"
 	r.Equal("http", cfg.MCPServers[1].Transport)
 	r.Equal("http://localhost:8080/mcp", cfg.MCPServers[1].URL)
 	r.Equal("Bearer taco-tuesday", cfg.MCPServers[1].Headers["Authorization"])
+}
+
+func TestAutoApproveRiskConfigAndEnv(t *testing.T) {
+	tests := map[string]struct {
+		toml    string
+		env     string
+		want    string
+		wantErr bool
+	}{
+		"default low when unset": {
+			toml: "",
+			want: AutoApproveRiskLow,
+		},
+		"explicit none": {
+			toml: `auto_approve_risk = "none"`,
+			want: AutoApproveRiskNone,
+		},
+		"explicit low uppercase normalized": {
+			toml: `auto_approve_risk = "LOW"`,
+			want: AutoApproveRiskLow,
+		},
+		"env override none": {
+			toml: `auto_approve_risk = "low"`,
+			env:  "none",
+			want: AutoApproveRiskNone,
+		},
+		"invalid value fails load": {
+			toml:    `auto_approve_risk = "medium"`,
+			wantErr: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			if tc.env != "" {
+				t.Setenv("ASKSH_AUTO_APPROVE_RISK", tc.env)
+			}
+			p := filepath.Join(t.TempDir(), "config.toml")
+			r.NoError(os.WriteFile(p, []byte(tc.toml), 0o600))
+
+			cfg, err := Load(p)
+			if tc.wantErr {
+				r.Error(err)
+				return
+			}
+			r.NoError(err)
+			r.Equal(tc.want, cfg.EffectiveAutoApproveRisk())
+		})
+	}
 }

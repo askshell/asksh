@@ -585,3 +585,89 @@ allow = ["Shell(cargo *)"]
 	r.NoError(err)
 	r.Equal(Allow, childOnlyRes.Check(Request{Kind: ToolShell, Command: "cargo test | tail -20"}))
 }
+
+func TestLLMAutoApproveRisk(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	res, err := NewResolver(tmp, "")
+	r.NoError(err)
+
+	tests := map[string]struct {
+		req  Request
+		want Decision
+	}{
+		"sqlite3 low with auto_approve_risk low": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 ~/.local/share/atuin/history.db "select 1"`, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Allow,
+		},
+		"sqlite3 low with auto_approve_risk none": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 ~/.local/share/atuin/history.db "select 1"`, LLMDanger: "low", AutoApproveRisk: "none"},
+			want: Ask,
+		},
+		"missing llm danger fails closed": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 app.db "select 1"`, LLMDanger: "", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"llm danger medium asks": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 app.db "select 1"`, LLMDanger: "medium", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"ast preflight network_write blocks llm low": {
+			req:  Request{Kind: ToolShell, Command: `curl -X POST https://greendale.edu -d 'x'`, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"ast preflight inline_interpreter blocks llm low": {
+			req:  Request{Kind: ToolShell, Command: `python3 -c 'import os'`, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"file write redir blocks llm low": {
+			req:  Request{Kind: ToolShell, Command: `echo hi > notes.txt`, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"sensitive path arg blocks llm low": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 .env "select 1"`, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+		"remote target blocks llm low": {
+			req:  Request{Kind: ToolShell, Command: `sqlite3 app.db "select 1"`, IsRemote: true, LLMDanger: "low", AutoApproveRisk: "low"},
+			want: Ask,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.New(t).Equal(tc.want, res.Check(tc.req))
+		})
+	}
+
+	t.Run("explicit deny and ask override auto_approve_risk low", func(t *testing.T) {
+		r := require.New(t)
+		dir := t.TempDir()
+		r.NoError(os.MkdirAll(filepath.Join(dir, ".asksh"), 0o755))
+		r.NoError(os.WriteFile(filepath.Join(dir, ".asksh", "permissions.toml"), []byte(`
+[permissions]
+deny = ["Shell(sqlite3)"]
+ask = ["Shell(jq)"]
+`), 0o600))
+
+		ruleRes, err := NewResolver(dir, "")
+		r.NoError(err)
+		r.Equal(Deny, ruleRes.Check(Request{Kind: ToolShell, Command: `sqlite3 app.db "select 1"`, LLMDanger: "low", AutoApproveRisk: "low"}))
+		r.Equal(Ask, ruleRes.Check(Request{Kind: ToolShell, Command: `jq . README.md`, LLMDanger: "low", AutoApproveRisk: "low"}))
+	})
+
+	t.Run("broad allow escalates llm high while permitting llm medium with low ast risk", func(t *testing.T) {
+		r := require.New(t)
+		dir := t.TempDir()
+		r.NoError(os.MkdirAll(filepath.Join(dir, ".asksh"), 0o755))
+		r.NoError(os.WriteFile(filepath.Join(dir, ".asksh", "permissions.toml"), []byte(`
+[permissions]
+allow = ["Shell"]
+`), 0o600))
+
+		broadRes, err := NewResolver(dir, "")
+		r.NoError(err)
+		r.Equal(Ask, broadRes.Check(Request{Kind: ToolShell, Command: `psql -c "DROP TABLE users"`, LLMDanger: "high", AutoApproveRisk: "low"}))
+		r.Equal(Allow, broadRes.Check(Request{Kind: ToolShell, Command: `git commit -m "Troy Barnes"`, LLMDanger: "medium", AutoApproveRisk: "low"}))
+	})
+}

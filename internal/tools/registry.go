@@ -504,12 +504,15 @@ func (t executeShellTool) Enabled(caps config.Capabilities, _, _ bool) bool {
 
 func (t executeShellTool) Permission(argsJSON, _ string) (permissions.Request, permissions.Rule, string) {
 	var args struct {
-		Command string `json:"command"`
+		Command     string `json:"command"`
+		Danger      string `json:"danger"`
+		DangerNotes string `json:"danger_notes"`
 	}
 	_ = decodeArgs(argsJSON, &args)
 	return permissions.Request{
-			Kind:    permissions.ToolShell,
-			Command: args.Command,
+			Kind:      permissions.ToolShell,
+			Command:   args.Command,
+			LLMDanger: args.Danger,
 		},
 		permissions.Rule{
 			Tool:     string(permissions.ToolShell),

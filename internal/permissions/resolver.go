@@ -57,6 +57,8 @@ type Request struct {
 	WorkingDir      string // working directory for default workspace & preflight checks
 	HasDynamic      bool   // for LoadSkill: true if skill embeds shell commands
 	IsRemote        bool   // true when targeting a remote SSH/container target
+	LLMDanger       string // LLM-reported risk ("low", "medium", "high"); empty fails closed for auto-approve
+	AutoApproveRisk string // configured LLM risk auto-approve threshold ("none" or "low")
 }
 
 type ruleSection struct {
@@ -241,7 +243,7 @@ func (r *Resolver) Check(req Request) Decision {
 		}
 	}
 
-	if req.Kind == ToolShell && !req.IsRemote && len(accumAllow) > 0 {
+	if req.Kind == ToolShell && !req.IsRemote && len(accumAllow) > 0 && !isHighLLMDanger(req.LLMDanger) {
 		if hybridShellAllowed(req.Command, accumAllow, workDir) {
 			return Allow
 		}
@@ -380,9 +382,30 @@ func allowCovered(req Request, allowRules []Rule, workingDir string) bool {
 	}
 
 	if hasBroadShellRule(allowRules) {
+		if isHighLLMDanger(req.LLMDanger) {
+			return false
+		}
 		return AnalyzeCommand(req.Command, workingDir).Level == RiskLow
 	}
 	return false
+}
+
+func parseLLMDanger(raw string) (RiskLevel, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low":
+		return RiskLow, true
+	case "medium", "med":
+		return RiskMedium, true
+	case "high":
+		return RiskHigh, true
+	default:
+		return "", false
+	}
+}
+
+func isHighLLMDanger(raw string) bool {
+	lvl, ok := parseLLMDanger(raw)
+	return ok && lvl == RiskHigh
 }
 
 func hasBroadShellRule(rules []Rule) bool {

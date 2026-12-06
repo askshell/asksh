@@ -454,7 +454,6 @@ func errorLabel(content string) string {
 }
 
 func renderSuggestedCommand(sc agent.SuggestedCommand) string {
-	danger := strings.ToLower(strings.TrimSpace(sc.Danger))
 	conf := strings.ToLower(strings.TrimSpace(sc.Confidence))
 	isDangerous := sc.IsDangerous()
 	lowConf := conf == "low" || conf == "medium" || conf == "med"
@@ -468,15 +467,8 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 	}
 
 	if isDangerous {
-		style := yellowStyle
-		label := "Medium"
-		if danger == "high" {
-			style = redStyle
-			label = "High"
-		}
-		b.WriteString("\n  " + style.Render("Danger: ") + style.Bold(true).Render(label))
-		if sc.DangerNotes != "" {
-			b.WriteString("\n  " + dimStyle.Render("└ ") + sc.DangerNotes)
+		if details := renderDangerDetails(sc.Danger, sc.DangerNotes, "  "); details != "" {
+			b.WriteString("\n" + details)
 		}
 	}
 	if details := renderPreflightDetails(sc.Preflight, "  "); details != "" {
@@ -498,6 +490,24 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 type permOption struct {
 	label  string
 	choice agent.PermissionChoice
+}
+
+func renderDangerDetails(danger, notes, indent string) string {
+	norm := strings.ToLower(strings.TrimSpace(danger))
+	if norm != "medium" && norm != "med" && norm != "high" {
+		return ""
+	}
+	style := yellowStyle
+	label := "Medium"
+	if norm == "high" {
+		style = redStyle
+		label = "High"
+	}
+	out := indent + style.Render("Danger: ") + style.Bold(true).Render(label)
+	if trimmed := strings.TrimSpace(notes); trimmed != "" {
+		out += "\n" + indent + dimStyle.Render("└ ") + trimmed
+	}
+	return out
 }
 
 func renderPreflightDetails(report *permissions.PreflightReport, indent string) string {
@@ -542,7 +552,7 @@ func renderPreflightDetails(report *permissions.PreflightReport, indent string) 
 }
 
 func permissionOptionsFor(tc agent.PendingToolCall, scope permissions.ProjectScope) []permOption {
-	if tc.PermReq.Kind == permissions.ToolShell && tc.Preflight != nil && tc.Preflight.Level != permissions.RiskLow {
+	if tc.RestrictsAlwaysAllow() {
 		return []permOption{
 			{label: "Allow", choice: agent.PermAllowOnce},
 			{label: "Deny", choice: agent.PermDeny},
@@ -578,6 +588,9 @@ func renderPermissionPrompt(tc agent.PendingToolCall, scope permissions.ProjectS
 	opts := permissionOptionsFor(tc, scope)
 	var b strings.Builder
 	b.WriteString(boldYellowStyle.Render("Permission required: ") + "Allow assistant to " + tc.Summary + "?\n")
+	if dangerDetails := renderDangerDetails(tc.Danger, tc.DangerNotes, "  "); dangerDetails != "" {
+		b.WriteString(dangerDetails + "\n")
+	}
 	if details := renderPreflightDetails(tc.Preflight, "  "); details != "" {
 		b.WriteString(details + "\n")
 	}
