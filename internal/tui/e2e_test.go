@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,4 +171,195 @@ func TestE2EHistoryToolToSuggestedCommandAndSQLite(t *testing.T) {
 	persisted, err := sessStore.LoadEvents("e2e-sess")
 	r.NoError(err)
 	r.GreaterOrEqual(len(persisted), 5)
+}
+
+func TestE2ESlashDiffAndUndo(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	rosterPath := filepath.Join(tmp, "rosters.txt")
+	original := "Troy Barnes\nAbed Nadir\n"
+	r.NoError(os.WriteFile(rosterPath, []byte(original), 0o600))
+
+	sessStore, err := session.Open(filepath.Join(tmp, "sessions.db"))
+	r.NoError(err)
+	defer func() {
+		r.NoError(sessStore.Close())
+	}()
+	_, err = sessStore.CreateSession("sess-undo", tmp, "")
+	r.NoError(err)
+
+	tracker := tools.NewFileReadTracker()
+	snapDir := filepath.Join(tmp, "snapshots", "sess-undo")
+	snapshots := tools.NewSnapshotStore(snapDir)
+
+	readOut := tools.ReadFile(rosterPath, 0, 100, tracker)
+	r.False(readOut.IsError)
+	editOut := tools.EditFile(rosterPath, "Abed Nadir", "Jeff Winger", false, tracker, snapshots)
+	r.False(editOut.IsError)
+
+	fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{
+		SessionID:     "sess-undo",
+		SessionStore:  sessStore,
+		FileTracker:   tracker,
+		SnapshotStore: snapshots,
+	})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// /diff displays unified diff for modified snapshot.
+	m.ed.SetValue("/diff")
+	m.Update(keySpecial(tea.KeyEnter))
+	view := m.View().Content
+	r.Contains(view, "-Abed Nadir")
+	r.Contains(view, "+Jeff Winger")
+
+	// /undo restores original contents and keeps FileTracker fresh.
+	m.ed.SetValue("/undo")
+	m.Update(keySpecial(tea.KeyEnter))
+
+	restoredData, err := os.ReadFile(rosterPath)
+	r.NoError(err)
+	r.Equal(original, string(restoredData))
+
+	fresh, err := tracker.CheckFreshness(tools.ResolveToolPath(rosterPath))
+	r.NoError(err)
+	r.Equal(tools.Fresh, fresh)
+	r.Contains(m.View().Content, "Restored 1 file(s):")
+}
+
+func TestE2ESlashSessionsForkResumeAndExport(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	studyFile := filepath.Join(tmp, "spanish101.txt")
+	r.NoError(os.WriteFile(studyFile, []byte("Chang\n"), 0o600))
+
+	sessStore, err := session.Open(filepath.Join(tmp, "sessions.db"))
+	r.NoError(err)
+	defer func() {
+		r.NoError(sessStore.Close())
+	}()
+
+	_, err = sessStore.CreateSession("sess-greendale-1", tmp, "")
+	r.NoError(err)
+	seedTracker := tools.NewFileReadTracker()
+	r.False(tools.ReadFile(studyFile, 0, 100, seedTracker).IsError)
+	trackerJSON, err := seedTracker.MarshalJSON()
+	r.NoError(err)
+	r.NoError(sessStore.SetMetadata("sess-greendale-1", "file_tracker", string(trackerJSON)))
+
+	for _, ev := range []agent.ConversationEvent{
+		{Kind: agent.EventUserMessage, Content: "inspect study room"},
+		{Kind: agent.EventToolCall, ToolID: "tc_1", ToolName: "suggest_command", ToolArgs: `{"command":"ls -la study/","danger":"low","confidence":"high"}`},
+		{Kind: agent.EventToolResult, ToolID: "tc_1", ToolName: "suggest_command", Content: "Displayed suggested command to user."},
+	} {
+		payload, mErr := ev.MarshalPayload()
+		r.NoError(mErr)
+		r.NoError(sessStore.AppendEvent("sess-greendale-1", string(ev.Kind), payload))
+	}
+
+	_, err = sessStore.CreateSession("sess-greendale-2", tmp, "")
+	r.NoError(err)
+	ev2, err := (agent.ConversationEvent{Kind: agent.EventUserMessage, Content: "paintball inventory"}).MarshalPayload()
+	r.NoError(err)
+	r.NoError(sessStore.AppendEvent("sess-greendale-2", string(agent.EventUserMessage), ev2))
+
+	liveTracker := tools.NewFileReadTracker()
+	fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, "", "", []agent.ConversationEvent{
+		{Kind: agent.EventUserMessage, Content: "paintball inventory"},
+	}, 0)
+	m := NewModel(fsm, Deps{
+		SessionID:     "sess-greendale-2",
+		SessionStore:  sessStore,
+		FileTracker:   liveTracker,
+		SnapshotStore: tools.NewSnapshotStore(filepath.Join(tmp, "snapshots", "sess-greendale-2")),
+	})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// /sessions lists both sessions.
+	m.ed.SetValue("/sessions")
+	m.Update(keySpecial(tea.KeyEnter))
+	view := m.View().Content
+	r.Contains(view, "sess-greendale-1")
+	r.Contains(view, "sess-greendale-2")
+
+	// /fork creates a new session ID and copies events.
+	m.ed.SetValue("/fork")
+	m.Update(keySpecial(tea.KeyEnter))
+	forkedID := m.deps.SessionID
+	r.NotEqual("sess-greendale-2", forkedID)
+	r.True(strings.HasPrefix(forkedID, "sess_"))
+	r.Contains(m.View().Content, "Forked session")
+	forkedEvents, err := sessStore.LoadEvents(forkedID)
+	r.NoError(err)
+	r.Len(forkedEvents, 1)
+
+	// /resume sess-greendale-1 reloads events and file_tracker metadata.
+	m.ed.SetValue("/resume sess-greendale-1")
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal("sess-greendale-1", m.deps.SessionID)
+	sc, ok := m.fsm.LatestSuggestedCommand()
+	r.True(ok)
+	r.Equal("ls -la study/", sc.Command)
+	fresh, err := liveTracker.CheckFreshness(tools.ResolveToolPath(studyFile))
+	r.NoError(err)
+	r.Equal(tools.Fresh, fresh)
+
+	// /export md and /export sh render transcripts out-of-band.
+	m.ed.SetValue("/export md")
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Contains(m.View().Content, "Session sess-greendale-1")
+	r.Contains(m.View().Content, "ls -la study/")
+
+	m.ed.SetValue("/export sh")
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Contains(m.View().Content, "#!/usr/bin/env bash")
+	r.Contains(m.View().Content, "ls -la study/")
+}
+
+func TestE2ERenderPreflightFindingsAndTargets(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	for i := range 7 {
+		r.NoError(os.WriteFile(filepath.Join(tmp, fmt.Sprintf("clue-%d.log", i)), []byte("x"), 0o600))
+	}
+
+	fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.fsm.SubmitPrompt("clean logs")
+	m.fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_rm",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name:      "suggest_command",
+			Arguments: `{"command":"rm -rf clue-*.log","danger":"low","confidence":"high"}`,
+		},
+	}})
+	m.fsm.OnStreamDone()
+
+	view := m.View().Content
+	r.Contains(view, "Danger:")
+	r.Contains(view, "High")
+	r.Contains(view, "Preflight:")
+	r.Contains(view, "rm_recursive_force")
+	r.Contains(view, "Targets (7):")
+	r.Contains(view, "(+2 more)")
+
+	// Autocomplete includes Wave 1 slash commands.
+	for prefix, wantCmd := range map[string]string{
+		"/di": "diff",
+		"/un": "undo",
+		"/se": "sessions",
+		"/re": "resume",
+		"/fo": "fork",
+		"/ex": "export",
+	} {
+		m.ed.SetValue(prefix)
+		m.updateSlashMatches()
+		r.NotEmpty(m.slashMatches, "prefix %s", prefix)
+		r.Equal(wantCmd, m.slashMatches[0].name, "prefix %s", prefix)
+	}
 }

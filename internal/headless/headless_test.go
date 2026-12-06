@@ -640,3 +640,98 @@ func TestFormatOutput(t *testing.T) {
 		r.Equal(in, decoded)
 	})
 }
+
+func TestRunASTPreflightEscalatesDangerAndRefusesExec(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	r.NoError(os.MkdirAll(filepath.Join(tmp, "paintball"), 0o755))
+	r.NoError(os.WriteFile(filepath.Join(tmp, "paintball", "ammo.txt"), []byte("blue paint"), 0o600))
+
+	// LLM mistakenly labels rm -rf as "low" danger.
+	argsJSON, err := json.Marshal(agent.SuggestedCommand{
+		Command:    "rm -rf paintball",
+		Danger:     "low",
+		Confidence: "high",
+	})
+	r.NoError(err)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []map[string]any{{
+						"index": 0,
+						"id":    "call_rm",
+						"type":  "function",
+						"function": map[string]any{
+							"name":      "suggest_command",
+							"arguments": string(argsJSON),
+						},
+					}},
+				},
+			}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "dean-model",
+	}
+
+	res, runErr := Run(context.Background(), Options{
+		Prompt:     "remove paintball directory",
+		WorkingDir: tmp,
+		UserShell:  "sh",
+		Execute:    true,
+		Yolo:       false,
+		Config:     cfg,
+		LLMClient:  llm.NewClient(),
+	})
+	r.Error(runErr)
+	r.Contains(runErr.Error(), "refusing to execute high-danger command")
+	r.False(res.Executed)
+	r.Equal("high", res.Danger)
+	r.Contains(res.DangerNotes, "rm -rf")
+	r.NotNil(res.Preflight)
+	r.Equal(permissions.RiskHigh, res.Preflight.Level)
+	r.NotEmpty(res.Preflight.Findings)
+	r.NotEmpty(res.Preflight.ExpandedTargets)
+
+	// Without --exec, returns Result with Preflight populated and JSON round-trips.
+	resNoExec, err := Run(context.Background(), Options{
+		Prompt:     "remove paintball directory",
+		WorkingDir: tmp,
+		UserShell:  "sh",
+		Config:     cfg,
+		LLMClient:  llm.NewClient(),
+	})
+	r.NoError(err)
+	r.Equal("high", resNoExec.Danger)
+	r.NotNil(resNoExec.Preflight)
+	jsonOut, err := FormatOutput(resNoExec, true)
+	r.NoError(err)
+	r.Contains(jsonOut, `"preflight"`)
+	r.Contains(jsonOut, `"rm_recursive_force"`)
+
+	// With --yolo and --exec, executes even AST-escalated high-danger command.
+	resYolo, err := Run(context.Background(), Options{
+		Prompt:     "remove paintball directory",
+		WorkingDir: tmp,
+		UserShell:  "sh",
+		Execute:    true,
+		Yolo:       true,
+		Config:     cfg,
+		LLMClient:  llm.NewClient(),
+	})
+	r.NoError(err)
+	r.True(resYolo.Executed)
+	r.NotNil(resYolo.ExitCode)
+	r.Equal(0, *resYolo.ExitCode)
+	_, statErr := os.Stat(filepath.Join(tmp, "paintball"))
+	r.ErrorIs(statErr, os.ErrNotExist)
+}

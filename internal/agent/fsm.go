@@ -75,6 +75,12 @@ const (
 	EffectCancelStream
 	EffectCancelTools
 	EffectExit
+	EffectDiff
+	EffectUndo
+	EffectListSessions
+	EffectResumeSession
+	EffectForkSession
+	EffectExportSession
 )
 
 // Effect is a data-only side-effect command returned by FSM transitions for the driver to execute.
@@ -88,6 +94,9 @@ type Effect struct {
 	TimeoutID  uint64
 	ExitAction ExitAction
 	ExitCmd    string
+	TargetPath string
+	SessionID  string
+	Format     string
 }
 
 // FSM is the pure state machine controlling conversation turns, tool approvals, and commands.
@@ -216,6 +225,12 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 			"- `/help` — show commands and keybindings",
 			"- `/new` — archive the current session and start fresh",
 			"- `/model [name]` — switch model profile or set model ID",
+			"- `/diff [path]` — show diffs for files modified in this session",
+			"- `/undo [path]` — restore snapshotted file(s) from this session",
+			"- `/sessions` — list recent sessions",
+			"- `/resume [id]` — resume a previous session",
+			"- `/fork` — fork the current session into a new session",
+			"- `/export [md|sh]` — export session as Markdown or shell script",
 			"",
 			"**Keybindings**",
 			"- `Enter` — send prompt, or run suggested command when input is empty",
@@ -267,6 +282,44 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		})
 		f.State = StateIdle
 		return nil
+
+	case "diff":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectDiff, TargetPath: args}}
+
+	case "undo":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectUndo, TargetPath: args}}
+
+	case "sessions":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectListSessions}}
+
+	case "resume":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectResumeSession, SessionID: args}}
+
+	case "fork":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectForkSession}}
+
+	case "export":
+		format := strings.ToLower(strings.TrimSpace(args))
+		switch format {
+		case "", "md", "markdown":
+			format = "md"
+		case "sh", "bash", "shell":
+			format = "sh"
+		default:
+			f.Events = append(f.Events, ConversationEvent{
+				Kind:    EventOutOfBand,
+				Content: fmt.Sprintf("Unsupported export format %q. Usage: `/export [md|sh]`.", args),
+			})
+			f.State = StateIdle
+			return nil
+		}
+		f.State = StateIdle
+		return []Effect{{Kind: EffectExportSession, Format: format}}
 
 	default:
 		if f.Skills != nil {
@@ -446,12 +499,19 @@ func (f *FSM) OnToolCallsReady(calls []llm.ToolCall) []Effect {
 	f.CurrentToolIdx = 0
 
 	for _, tc := range calls {
-		effects = append(effects, f.recordEvent(ConversationEvent{
+		ev := ConversationEvent{
 			Kind:     EventToolCall,
 			ToolID:   tc.ID,
 			ToolName: tc.Function.Name,
 			ToolArgs: tc.Function.Arguments,
-		}))
+		}
+		if tc.Function.Name == "suggest_command" {
+			if sc, ok := ParseSuggestedCommand(tc.Function.Arguments); ok {
+				report := permissions.AnalyzeCommand(sc.Command, f.WorkingDir)
+				ev.Preflight = &report
+			}
+		}
+		effects = append(effects, f.recordEvent(ev))
 
 		if tc.Function.Name == "suggest_command" {
 			// Immediately record synthetic tool_result to preserve OpenAI tool_call/tool_result pairing.

@@ -50,16 +50,17 @@ type Options struct {
 
 // Result holds the outcome of a headless run.
 type Result struct {
-	Text        string `json:"text,omitempty"`
-	Command     string `json:"command,omitempty"`
-	Danger      string `json:"danger,omitempty"`
-	DangerNotes string `json:"danger_notes,omitempty"`
-	Confidence  string `json:"confidence,omitempty"`
-	Executed    bool   `json:"executed"`
-	ExitCode    *int   `json:"exit_code,omitempty"`
-	Stdout      string `json:"stdout,omitempty"`
-	Stderr      string `json:"stderr,omitempty"`
-	ToolCalls   int    `json:"tool_calls"`
+	Text        string                       `json:"text,omitempty"`
+	Command     string                       `json:"command,omitempty"`
+	Danger      string                       `json:"danger,omitempty"`
+	DangerNotes string                       `json:"danger_notes,omitempty"`
+	Confidence  string                       `json:"confidence,omitempty"`
+	Preflight   *permissions.PreflightReport `json:"preflight,omitempty"`
+	Executed    bool                         `json:"executed"`
+	ExitCode    *int                         `json:"exit_code,omitempty"`
+	Stdout      string                       `json:"stdout,omitempty"`
+	Stderr      string                       `json:"stderr,omitempty"`
+	ToolCalls   int                          `json:"tool_calls"`
 }
 
 // Run executes a single non-interactive prompt/stdin turn loop against agent.FSM.
@@ -102,10 +103,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	sc, hasCmd := fsm.LatestSuggestedCommand()
 	if hasCmd {
+		if sc.Preflight == nil {
+			report := permissions.AnalyzeCommand(sc.Command, opts.WorkingDir)
+			sc = agent.ApplyPreflight(sc, report)
+		}
 		res.Command = sc.Command
 		res.Danger = sc.Danger
 		res.DangerNotes = sc.DangerNotes
 		res.Confidence = sc.Confidence
+		res.Preflight = sc.Preflight
 	}
 
 	if !opts.Execute || !hasCmd {

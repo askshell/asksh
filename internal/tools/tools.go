@@ -130,6 +130,14 @@ func NewSnapshotStore(dir string) *SnapshotStore {
 	return &SnapshotStore{dir: dir}
 }
 
+// Dir returns the directory where this SnapshotStore persists backups.
+func (s *SnapshotStore) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
+}
+
 // Backup saves the original contents of resolvedPath once per session and updates manifest.json.
 func (s *SnapshotStore) Backup(resolvedPath string) error {
 	if s == nil || s.dir == "" {

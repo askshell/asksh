@@ -17,6 +17,7 @@ import (
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/paths"
@@ -64,6 +65,16 @@ func run(args []string) error {
 			return runUpdate(args[1:])
 		case "inline":
 			return runInline(args[1:])
+		case "undo":
+			return runUndo(args[1:], os.Stdout)
+		case "diff":
+			return runDiff(args[1:], os.Stdout)
+		case "sessions":
+			return runSessions(args[1:], os.Stdout)
+		case "search":
+			return runSearch(args[1:], os.Stdout)
+		case "export":
+			return runExport(args[1:], os.Stdout)
 		}
 	}
 	return runInline(args)
@@ -73,12 +84,17 @@ func printUsage() {
 	fmt.Println(`asksh - standalone shell command assistant
 
 Usage:
-  asksh [flags] [prompt...]        Launch the inline assistant
-  asksh inline [flags] [prompt...] Launch the inline assistant
-  asksh setup [--config path]      Run interactive configuration wizard
-  asksh init <zsh|bash|fish>       Print shell keybinding integration
-  asksh update                     Update asksh to the latest release
-  asksh version                    Print version
+  asksh [flags] [prompt...]                   Launch inline or headless pipe assistant
+  asksh inline [flags] [prompt...]            Launch inline or headless pipe assistant
+  asksh undo [--session id] [--file path]     Restore snapshotted files from a session
+  asksh diff [--session id]                   Show diffs for snapshotted files in a session
+  asksh sessions [--all] [--limit N]          List recorded sessions
+  asksh search <query> [--limit N]            Search session history
+  asksh export <session-id> [--format md|sh]  Export a session as Markdown or shell script
+  asksh setup [--config path]                 Run interactive configuration wizard
+  asksh init <zsh|bash|fish>                  Print shell keybinding integration
+  asksh update                                Update asksh to the latest release
+  asksh version                               Print version
 
 Flags:
   --base-url string   OpenAI-compatible base URL (overrides config / ASKSH_BASE_URL)
@@ -86,6 +102,9 @@ Flags:
   --model string      Model ID or alias (overrides config / ASKSH_MODEL)
   --config string     Path to config.toml
   --yolo              Auto-approve all tool calls without asking
+  -p, --pipe          Run non-interactively in pipe mode
+  -x, --exec          Execute suggested command non-interactively (refuses high danger without --yolo)
+  --json              Emit structured JSON output in pipe mode
   -v, --verbose       Write debug logs to asksh.log`)
 }
 
@@ -155,7 +174,272 @@ func writeUpdateResult(w io.Writer, res updater.Result) {
 	_, _ = fmt.Fprintf(w, "✓ Installed asksh v%s (%s)\n", res.Updated, paths.DisplayFromHome(res.ExecPath))
 }
 
+const maxPipeStdinBytes = 64 * 1024
+
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	rest := args
+	for len(rest) > 0 {
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		if rem[0] == "--" {
+			positionals = append(positionals, rem[1:]...)
+			break
+		}
+		positionals = append(positionals, rem[0])
+		rest = rem[1:]
+	}
+	return positionals, nil
+}
+
+func runUndo(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("undo", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		sessionID string
+		filePath  string
+	)
+	fs.StringVar(&sessionID, "session", "", "")
+	fs.StringVar(&filePath, "file", "", "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh undo [--session id] [--file path]")
+	}
+
+	explicitSession := sessionID != ""
+	snapshotsRoot := paths.SnapshotsDir()
+	if sessionID == "" {
+		sessionID, err = tools.FindLatestSnapshotSession(snapshotsRoot)
+		if err != nil {
+			return err
+		}
+		if sessionID == "" {
+			_, _ = fmt.Fprintln(w, "No snapshot sessions found.")
+			return nil
+		}
+	}
+
+	store := tools.NewSnapshotStore(filepath.Join(snapshotsRoot, sessionID))
+	if filePath != "" {
+		resolved := tools.ResolveToolPath(filePath)
+		if err := store.Restore(resolved); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(w, "Restored %s (session %s)\n", paths.DisplayFromHome(resolved), sessionID)
+		return nil
+	}
+
+	restored, err := store.RestoreAll()
+	if err != nil {
+		return err
+	}
+	if len(restored) == 0 {
+		if explicitSession {
+			return fmt.Errorf("no snapshots found for session %q", sessionID)
+		}
+		_, _ = fmt.Fprintf(w, "No snapshotted files found in session %s.\n", sessionID)
+		return nil
+	}
+
+	for _, p := range restored {
+		_, _ = fmt.Fprintf(w, "Restored %s\n", paths.DisplayFromHome(p))
+	}
+	return nil
+}
+
+func runDiff(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var sessionID string
+	fs.StringVar(&sessionID, "session", "", "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh diff [--session id]")
+	}
+
+	snapshotsRoot := paths.SnapshotsDir()
+	if sessionID == "" {
+		sessionID, err = tools.FindLatestSnapshotSession(snapshotsRoot)
+		if err != nil {
+			return err
+		}
+		if sessionID == "" {
+			_, _ = fmt.Fprintln(w, "No snapshot sessions found.")
+			return nil
+		}
+	}
+
+	store := tools.NewSnapshotStore(filepath.Join(snapshotsRoot, sessionID))
+	diffs, err := store.DiffAll()
+	if err != nil {
+		return err
+	}
+	if len(diffs) == 0 {
+		_, _ = fmt.Fprintf(w, "No changes in session %s.\n", sessionID)
+		return nil
+	}
+
+	for _, d := range diffs {
+		_, _ = fmt.Fprint(w, d.UnifiedDiff)
+	}
+	return nil
+}
+
+func runSessions(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		includeAll bool
+		limit      int
+	)
+	fs.BoolVar(&includeAll, "all", false, "")
+	fs.IntVar(&limit, "limit", 20, "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh sessions [--all] [--limit N]")
+	}
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	defer func() {
+		_ = sessStore.Close()
+	}()
+
+	summaries, err := sessStore.ListSessions(limit, includeAll)
+	if err != nil {
+		return err
+	}
+	if len(summaries) == 0 {
+		_, _ = fmt.Fprintln(w, "No sessions found.")
+		return nil
+	}
+
+	for _, s := range summaries {
+		archivedTag := ""
+		if s.Archived {
+			archivedTag = " [archived]"
+		}
+		preview := ""
+		if s.Preview != "" {
+			preview = "  " + s.Preview
+		}
+		_, _ = fmt.Fprintf(
+			w,
+			"%s  %s  %d events  %s%s%s\n",
+			s.ID,
+			s.UpdatedAt.Local().Format("2006-01-02 15:04"),
+			s.EventCount,
+			paths.DisplayFromHome(s.CWD),
+			archivedTag,
+			preview,
+		)
+	}
+	return nil
+}
+
+func runSearch(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var limit int
+	fs.IntVar(&limit, "limit", 20, "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return errors.New("usage: asksh search <query> [--limit N]")
+	}
+	query := strings.TrimSpace(strings.Join(pos, " "))
+	if query == "" {
+		return errors.New("usage: asksh search <query> [--limit N]")
+	}
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	defer func() {
+		_ = sessStore.Close()
+	}()
+
+	hits, err := sessStore.Search(query, limit)
+	if err != nil {
+		return err
+	}
+	if len(hits) == 0 {
+		_, _ = fmt.Fprintln(w, "No matching sessions found.")
+		return nil
+	}
+
+	for _, h := range hits {
+		_, _ = fmt.Fprintf(
+			w,
+			"%s  %s  [%s]  %s\n  %s\n",
+			h.SessionID,
+			h.CreatedAt.Local().Format("2006-01-02 15:04"),
+			h.Kind,
+			paths.DisplayFromHome(h.CWD),
+			h.Snippet,
+		)
+	}
+	return nil
+}
+
+func runExport(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var format string
+	fs.StringVar(&format, "format", "md", "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) != 1 {
+		return errors.New("usage: asksh export <session-id> [--format md|sh]")
+	}
+	sessionID := pos[0]
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	defer func() {
+		_ = sessStore.Close()
+	}()
+
+	var out string
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "md", "markdown":
+		out, err = sessStore.ExportMarkdown(sessionID)
+	case "sh", "bash", "shell":
+		out, err = sessStore.ExportShellScript(sessionID)
+	default:
+		return fmt.Errorf("unsupported export format %q (expected md or sh)", format)
+	}
+	if err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprint(w, out)
+	return nil
+}
+
 func runInline(args []string) error {
+	return runInlineWithIO(args, os.Stdin, os.Stdout)
+}
+
+func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	fs := flag.NewFlagSet("inline", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -167,6 +451,9 @@ func runInline(args []string) error {
 		configPath string
 		yolo       bool
 		verbose    bool
+		pipeMode   bool
+		execMode   bool
+		jsonOut    bool
 	)
 
 	fs.BoolVar(&hook, "hook", false, "")
@@ -177,8 +464,18 @@ func runInline(args []string) error {
 	fs.BoolVar(&yolo, "yolo", false, "")
 	fs.BoolVar(&verbose, "verbose", false, "")
 	fs.BoolVar(&verbose, "v", false, "")
+	fs.BoolVar(&pipeMode, "pipe", false, "")
+	fs.BoolVar(&pipeMode, "p", false, "")
+	fs.BoolVar(&execMode, "exec", false, "")
+	fs.BoolVar(&execMode, "x", false, "")
+	fs.BoolVar(&jsonOut, "json", false, "")
 
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pipeMode, stdinText, err := resolvePipeInput(pipeMode, execMode, jsonOut, hook, stdin)
+	if err != nil {
 		return err
 	}
 
@@ -274,38 +571,40 @@ func runInline(args []string) error {
 		tracker      = tools.NewFileReadTracker()
 	)
 
-	resumable, err := sessStore.FindResumable(cwd, vcsRoot, window)
-	if err != nil {
-		logger.Printf("find resumable error: %v", err)
-	}
-	if resumable != nil {
-		stored, loadErr := sessStore.LoadEvents(resumable.ID)
-		if loadErr == nil {
-			var loaded []agent.ConversationEvent
-			hasAPI := false
-			for _, se := range stored {
-				ev, uErr := agent.UnmarshalConversationEvent(se.Payload)
-				if uErr != nil {
-					continue
+	if !pipeMode {
+		resumable, err := sessStore.FindResumable(cwd, vcsRoot, window)
+		if err != nil {
+			logger.Printf("find resumable error: %v", err)
+		}
+		if resumable != nil {
+			stored, loadErr := sessStore.LoadEvents(resumable.ID)
+			if loadErr == nil {
+				var loaded []agent.ConversationEvent
+				hasAPI := false
+				for _, se := range stored {
+					ev, uErr := agent.UnmarshalConversationEvent(se.Payload)
+					if uErr != nil {
+						continue
+					}
+					if ev.IsAPIContent() {
+						hasAPI = true
+					}
+					loaded = append(loaded, ev)
 				}
-				if ev.IsAPIContent() {
-					hasAPI = true
-				}
-				loaded = append(loaded, ev)
-			}
-			if hasAPI {
-				sessionID = resumable.ID
-				events = append(loaded, agent.ConversationEvent{
-					Kind:    agent.EventSystemContext,
-					Content: "[Note: The user started a new asksh invocation. Earlier messages are from a prior invocation.]",
-				})
-				viewStart = len(events)
-				resumeNotice = fmt.Sprintf(
-					"  Continuing previous session (last active %s ago) — type /new to start fresh",
-					formatHumanAgo(time.Since(resumable.UpdatedAt)),
-				)
-				if rawTracker, ok, _ := sessStore.GetMetadata(sessionID, "file_tracker"); ok && rawTracker != "" {
-					_ = tracker.UnmarshalJSON([]byte(rawTracker))
+				if hasAPI {
+					sessionID = resumable.ID
+					events = append(loaded, agent.ConversationEvent{
+						Kind:    agent.EventSystemContext,
+						Content: "[Note: The user started a new asksh invocation. Earlier messages are from a prior invocation.]",
+					})
+					viewStart = len(events)
+					resumeNotice = fmt.Sprintf(
+						"  Continuing previous session (last active %s ago) — type /new to start fresh",
+						formatHumanAgo(time.Since(resumable.UpdatedAt)),
+					)
+					if rawTracker, ok, _ := sessStore.GetMetadata(sessionID, "file_tracker"); ok && rawTracker != "" {
+						_ = tracker.UnmarshalJSON([]byte(rawTracker))
+					}
 				}
 			}
 		}
@@ -319,7 +618,6 @@ func runInline(args []string) error {
 	}
 
 	snapshotStore := tools.NewSnapshotStore(filepath.Join(paths.SnapshotsDir(), sessionID))
-	fsm := agent.NewFSM(cfg, permResolver, skillReg, cwd, vcsRoot, globalPerm, events, viewStart)
 
 	sysCWD := ""
 	if cfg.Opening.ShouldSendCWD() {
@@ -334,6 +632,48 @@ func runInline(args []string) error {
 		Skills:         skillSummaries,
 		SkillsOverflow: skillOverflow,
 	}
+
+	initialPrompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if pipeMode {
+		res, err := headless.Run(context.Background(), headless.Options{
+			Prompt:        initialPrompt,
+			StdinText:     stdinText,
+			Model:         model,
+			WorkingDir:    cwd,
+			VCSRoot:       vcsRoot,
+			UserShell:     userShell,
+			Execute:       execMode,
+			JSONOutput:    jsonOut,
+			Yolo:          cfg.Yolo,
+			Config:        cfg,
+			Permissions:   permResolver,
+			Skills:        skillReg,
+			LLMClient:     llm.NewClient(),
+			SystemContext: sysCtx,
+			HistoryStore:  histStore,
+			SessionStore:  sessStore,
+			SessionID:     sessionID,
+			FileTracker:   tracker,
+			SnapshotStore: snapshotStore,
+		})
+		if err != nil {
+			return err
+		}
+		out, err := headless.FormatOutput(res, jsonOut)
+		if err != nil {
+			return err
+		}
+		if out != "" {
+			if strings.HasSuffix(out, "\n") {
+				_, _ = fmt.Fprint(stdout, out)
+			} else {
+				_, _ = fmt.Fprintln(stdout, out)
+			}
+		}
+		return nil
+	}
+
+	fsm := agent.NewFSM(cfg, permResolver, skillReg, cwd, vcsRoot, globalPerm, events, viewStart)
 
 	checker := updater.NewChecker(paths.UpdateCheckFile())
 	cachedUpdate, needsRefresh := checker.CachedCheck(version)
@@ -362,7 +702,6 @@ func runInline(args []string) error {
 		}
 	}
 
-	initialPrompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	deps := tui.Deps{
 		ConfigPath:    configPath,
 		SessionID:     sessionID,
@@ -413,6 +752,31 @@ func emitShellResult(res tui.Result, hook bool) {
 	if res.Kind == tui.ExitExecute || res.Kind == tui.ExitInsert {
 		fmt.Println(res.Command)
 	}
+}
+
+func resolvePipeInput(pipeFlag, execFlag, jsonFlag, hook bool, stdin *os.File) (bool, string, error) {
+	stdinIsTTY := isCharDevice(stdin)
+	pipeMode := pipeFlag || execFlag || jsonFlag || (!hook && !stdinIsTTY)
+	if hook || stdinIsTTY || stdin == nil {
+		return pipeMode, "", nil
+	}
+	limited := io.LimitReader(stdin, maxPipeStdinBytes+4)
+	rawStdin, err := io.ReadAll(limited)
+	if err != nil {
+		return false, "", fmt.Errorf("reading stdin: %w", err)
+	}
+	return pipeMode, string(rawStdin), nil
+}
+
+func isCharDevice(f *os.File) bool {
+	if f == nil {
+		return true
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
 }
 
 func detectShell() string {

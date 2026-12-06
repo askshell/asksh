@@ -470,6 +470,41 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 			b.WriteString("\n  " + dimStyle.Render("└ ") + sc.DangerNotes)
 		}
 	}
+	if sc.Preflight != nil {
+		if len(sc.Preflight.Findings) > 0 {
+			b.WriteString("\n  " + dimStyle.Render("Preflight:"))
+			for _, f := range sc.Preflight.Findings {
+				badge := yellowStyle.Render("[" + string(f.Level) + "]")
+				if f.Level == permissions.RiskHigh {
+					badge = redStyle.Render("[" + string(f.Level) + "]")
+				}
+				line := badge + " " + f.Reason
+				if f.Rule != "" {
+					line = badge + " " + dimStyle.Render(f.Rule+":") + " " + f.Reason
+				}
+				b.WriteString("\n  " + dimStyle.Render("└ ") + line)
+			}
+		}
+		if len(sc.Preflight.ExpandedTargets) > 0 {
+			const maxTargetSample = 5
+			countLabel := fmt.Sprintf("%d", len(sc.Preflight.ExpandedTargets))
+			if sc.Preflight.TruncatedTargets {
+				countLabel += "+"
+			}
+			sampleCount := min(maxTargetSample, len(sc.Preflight.ExpandedTargets))
+			samples := make([]string, 0, sampleCount)
+			for _, p := range sc.Preflight.ExpandedTargets[:sampleCount] {
+				samples = append(samples, paths.DisplayFromHome(p))
+			}
+			targetLine := fmt.Sprintf("Targets (%s): %s", countLabel, strings.Join(samples, ", "))
+			if rem := len(sc.Preflight.ExpandedTargets) - sampleCount; rem > 0 {
+				targetLine += fmt.Sprintf(" (+%d more)", rem)
+			} else if sc.Preflight.TruncatedTargets {
+				targetLine += " (truncated)"
+			}
+			b.WriteString("\n  " + dimStyle.Render("└ "+targetLine))
+		}
+	}
 	if lowConf {
 		label := "Medium"
 		if conf == "low" {

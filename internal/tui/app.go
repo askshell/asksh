@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/rselbach/asksh/internal/config"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
@@ -120,6 +123,12 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 		{name: "help", description: "Show commands and keybindings"},
 		{name: "new", description: "Archive the current session and start fresh"},
 		{name: "model", description: "Switch model profile or set model ID"},
+		{name: "diff", description: "Show diffs for files modified in this session"},
+		{name: "undo", description: "Restore snapshotted file(s) from this session"},
+		{name: "sessions", description: "List recent sessions"},
+		{name: "resume", description: "Resume a previous session"},
+		{name: "fork", description: "Fork the current session into a new session"},
+		{name: "export", description: "Export session as Markdown or shell script"},
 	}
 	if fsm.Skills != nil {
 		for _, s := range fsm.Skills.All() {
@@ -417,11 +426,34 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 		case agent.EffectArchiveSession:
 			m.pushedEvents = 0
 			if m.deps.SessionStore != nil && m.deps.SessionID != "" {
-				_ = m.deps.SessionStore.Archive(m.deps.SessionID)
+				oldID := m.deps.SessionID
+				_ = m.deps.SessionStore.Archive(oldID)
 				newID := fmt.Sprintf("sess_%d", time.Now().UnixNano())
 				m.deps.SessionID = newID
 				_, _ = m.deps.SessionStore.CreateSession(newID, m.fsm.WorkingDir, m.fsm.VCSRoot)
+				m.switchSnapshotSession(oldID, newID)
 			}
+			if m.deps.FileTracker != nil {
+				_ = m.deps.FileTracker.UnmarshalJSON(nil)
+			}
+
+		case agent.EffectDiff:
+			m.handleDiffEffect(eff.TargetPath)
+
+		case agent.EffectUndo:
+			m.handleUndoEffect(eff.TargetPath)
+
+		case agent.EffectListSessions:
+			m.handleListSessionsEffect()
+
+		case agent.EffectResumeSession:
+			m.handleResumeSessionEffect(eff.SessionID)
+
+		case agent.EffectForkSession:
+			m.handleForkSessionEffect()
+
+		case agent.EffectExportSession:
+			m.handleExportSessionEffect(eff.Format)
 
 		case agent.EffectSaveModel:
 			if m.deps.ConfigPath != "" {
@@ -476,6 +508,292 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 		}
 	}
 	return cmds
+}
+
+func (m *Model) appendOutOfBand(content string) {
+	m.fsm.Events = append(m.fsm.Events, agent.ConversationEvent{
+		Kind:    agent.EventOutOfBand,
+		Content: content,
+	})
+}
+
+func (m *Model) switchSnapshotSession(oldID, newID string) {
+	if m.deps.SnapshotStore == nil || newID == "" {
+		return
+	}
+	dir := m.deps.SnapshotStore.Dir()
+	if dir != "" && filepath.Base(dir) == oldID {
+		m.deps.SnapshotStore = tools.NewSnapshotStore(filepath.Join(filepath.Dir(dir), newID))
+	}
+}
+
+func resolvePathForWorkingDir(raw, workingDir string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && workingDir != "" && !filepath.IsAbs(trimmed) &&
+		trimmed != "~" && !strings.HasPrefix(trimmed, "~/") && !strings.HasPrefix(trimmed, "$") {
+		trimmed = filepath.Join(workingDir, trimmed)
+	}
+	return tools.ResolveToolPath(trimmed)
+}
+
+func (m *Model) handleDiffEffect(targetPath string) {
+	if m.deps.SnapshotStore == nil {
+		m.appendOutOfBand("No snapshot store configured for this session.")
+		return
+	}
+	if strings.TrimSpace(targetPath) != "" {
+		resolved := resolvePathForWorkingDir(targetPath, m.fsm.WorkingDir)
+		diff, err := m.deps.SnapshotStore.Diff(resolved)
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Diff failed: %v", err))
+			return
+		}
+		if diff == "" {
+			m.appendOutOfBand(fmt.Sprintf("No changes for `%s`.", paths.DisplayFromHome(resolved)))
+			return
+		}
+		m.appendOutOfBand("```diff\n" + strings.TrimRight(diff, "\n") + "\n```")
+		return
+	}
+
+	diffs, err := m.deps.SnapshotStore.DiffAll()
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Diff failed: %v", err))
+		return
+	}
+	if len(diffs) == 0 {
+		m.appendOutOfBand("No modified snapshotted files in this session.")
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString("```diff\n")
+	for i, d := range diffs {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strings.TrimRight(d.UnifiedDiff, "\n"))
+		b.WriteByte('\n')
+	}
+	b.WriteString("```")
+	m.appendOutOfBand(b.String())
+}
+
+func (m *Model) handleUndoEffect(targetPath string) {
+	if m.deps.SnapshotStore == nil {
+		m.appendOutOfBand("No snapshot store configured for this session.")
+		return
+	}
+
+	var restored []string
+	if strings.TrimSpace(targetPath) != "" {
+		resolved := resolvePathForWorkingDir(targetPath, m.fsm.WorkingDir)
+		if err := m.deps.SnapshotStore.Restore(resolved); err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Undo failed: %v", err))
+			return
+		}
+		restored = []string{resolved}
+	} else {
+		var err error
+		restored, err = m.deps.SnapshotStore.RestoreAll()
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Undo failed: %v", err))
+			return
+		}
+		if len(restored) == 0 {
+			m.appendOutOfBand("No snapshotted files to restore in this session.")
+			return
+		}
+	}
+
+	m.syncTrackerAfterRestore(restored)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Restored %d file(s):", len(restored))
+	for _, p := range restored {
+		fmt.Fprintf(&b, "\n- `%s`", paths.DisplayFromHome(p))
+	}
+	m.appendOutOfBand(b.String())
+}
+
+func (m *Model) syncTrackerAfterRestore(restored []string) {
+	if m.deps.FileTracker == nil {
+		return
+	}
+	for _, p := range restored {
+		resolved := tools.ResolveToolPath(p)
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			continue
+		}
+		m.deps.FileTracker.Record(resolved, data, info.ModTime())
+	}
+	if m.deps.SessionStore != nil && m.deps.SessionID != "" {
+		if raw, err := m.deps.FileTracker.MarshalJSON(); err == nil {
+			_ = m.deps.SessionStore.SetMetadata(m.deps.SessionID, "file_tracker", string(raw))
+		}
+	}
+}
+
+func (m *Model) handleListSessionsEffect() {
+	if m.deps.SessionStore == nil {
+		m.appendOutOfBand("Session store is unavailable.")
+		return
+	}
+	summaries, err := m.deps.SessionStore.ListSessions(20, false)
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to list sessions: %v", err))
+		return
+	}
+	if len(summaries) == 0 {
+		m.appendOutOfBand("No sessions found.")
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString("**Recent sessions**")
+	for _, s := range summaries {
+		tag := ""
+		if s.ID == m.deps.SessionID {
+			tag = " _(current)_"
+		}
+		line := fmt.Sprintf("\n- `%s`%s — %d events, %s (%s)",
+			s.ID, tag, s.EventCount, s.UpdatedAt.Local().Format("2006-01-02 15:04"), paths.DisplayFromHome(s.CWD))
+		if s.Preview != "" {
+			line += " — " + s.Preview
+		}
+		b.WriteString(line)
+	}
+	m.appendOutOfBand(b.String())
+}
+
+func (m *Model) handleResumeSessionEffect(targetID string) {
+	if m.deps.SessionStore == nil {
+		m.appendOutOfBand("Session store is unavailable.")
+		return
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		var err error
+		targetID, err = m.findLatestOtherSession()
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Failed to find session: %v", err))
+			return
+		}
+		if targetID == "" {
+			m.appendOutOfBand("No other session found to resume.")
+			return
+		}
+	}
+
+	sess, err := m.deps.SessionStore.GetSession(targetID)
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to load session `%s`: %v", targetID, err))
+		return
+	}
+	if sess == nil {
+		m.appendOutOfBand(fmt.Sprintf("Session `%s` not found.", targetID))
+		return
+	}
+
+	stored, err := m.deps.SessionStore.LoadEvents(targetID)
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to load events for `%s`: %v", targetID, err))
+		return
+	}
+
+	loaded := make([]agent.ConversationEvent, 0, len(stored))
+	for _, se := range stored {
+		ev, uErr := agent.UnmarshalConversationEvent(se.Payload)
+		if uErr != nil {
+			continue
+		}
+		loaded = append(loaded, ev)
+	}
+
+	if m.deps.FileTracker == nil {
+		m.deps.FileTracker = tools.NewFileReadTracker()
+	}
+	_ = m.deps.FileTracker.UnmarshalJSON(nil)
+	if rawTracker, ok, err := m.deps.SessionStore.GetMetadata(targetID, "file_tracker"); err == nil && ok && rawTracker != "" {
+		_ = m.deps.FileTracker.UnmarshalJSON([]byte(rawTracker))
+	}
+
+	oldID := m.deps.SessionID
+	m.deps.SessionID = targetID
+	m.switchSnapshotSession(oldID, targetID)
+	m.fsm.Events = loaded
+	m.fsm.ViewStart = 0
+	m.pushedEvents = 0
+	m.fsm.StreamingText = ""
+	m.fsm.LastError = ""
+	m.fsm.Queue = nil
+	m.fsm.CurrentToolIdx = 0
+	m.fsm.SessionFileAllowed = make(map[string]bool)
+	m.fsm.State = agent.StateIdle
+
+	m.appendOutOfBand(fmt.Sprintf("Resumed session `%s` (%d events).", targetID, len(loaded)))
+}
+
+func (m *Model) findLatestOtherSession() (string, error) {
+	for _, includeArchived := range []bool{false, true} {
+		summaries, err := m.deps.SessionStore.ListSessions(20, includeArchived)
+		if err != nil {
+			return "", err
+		}
+		for _, s := range summaries {
+			if s.ID != m.deps.SessionID {
+				return s.ID, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func (m *Model) handleForkSessionEffect() {
+	if m.deps.SessionStore == nil || m.deps.SessionID == "" {
+		m.appendOutOfBand("Session store is unavailable.")
+		return
+	}
+	oldID := m.deps.SessionID
+	newID := fmt.Sprintf("sess_%d", time.Now().UnixNano())
+	if newID == oldID {
+		newID = fmt.Sprintf("sess_%d", time.Now().UnixNano()+1)
+	}
+	if _, err := m.deps.SessionStore.ForkSession(oldID, newID, m.fsm.WorkingDir, m.fsm.VCSRoot); err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to fork session: %v", err))
+		return
+	}
+	m.deps.SessionID = newID
+	m.switchSnapshotSession(oldID, newID)
+	m.appendOutOfBand(fmt.Sprintf("Forked session `%s` into `%s`.", oldID, newID))
+}
+
+func (m *Model) handleExportSessionEffect(format string) {
+	if m.deps.SessionStore == nil || m.deps.SessionID == "" {
+		m.appendOutOfBand("Session store is unavailable.")
+		return
+	}
+	switch format {
+	case "sh":
+		script, err := m.deps.SessionStore.ExportShellScript(m.deps.SessionID)
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Export failed: %v", err))
+			return
+		}
+		m.appendOutOfBand("```bash\n" + strings.TrimRight(script, "\n") + "\n```")
+	default:
+		md, err := m.deps.SessionStore.ExportMarkdown(m.deps.SessionID)
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Export failed: %v", err))
+			return
+		}
+		m.appendOutOfBand(strings.TrimRight(md, "\n"))
+	}
 }
 
 func (m *Model) startStreamCmd() tea.Cmd {

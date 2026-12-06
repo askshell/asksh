@@ -2,9 +2,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/rselbach/asksh/internal/agent"
+	"github.com/rselbach/asksh/internal/headless"
+	"github.com/rselbach/asksh/internal/session"
+	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/updater"
 	"github.com/stretchr/testify/require"
 )
@@ -104,4 +115,199 @@ func TestRunUpdateRejectsExtraArgs(t *testing.T) {
 			r.Equal("usage: asksh update", err.Error())
 		})
 	}
+}
+
+func TestRunDiffAndUndoSubcommands(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	work := t.TempDir()
+	notePath := filepath.Join(work, "study-notes.txt")
+	r.NoError(os.WriteFile(notePath, []byte("Troy Barnes\nAbed Nadir\n"), 0o600))
+
+	snapDir := filepath.Join(home, "data", "snapshots", "sess_greendale")
+	store := tools.NewSnapshotStore(snapDir)
+	tracker := tools.NewFileReadTracker()
+	r.False(tools.ReadFile(notePath, 0, 100, tracker).IsError)
+	r.False(tools.EditFile(notePath, "Abed Nadir", "Jeff Winger", false, tracker, store).IsError)
+
+	// Diff against latest snapshot session.
+	var diffOut bytes.Buffer
+	r.NoError(runDiff(nil, &diffOut))
+	r.Contains(diffOut.String(), "-Abed Nadir")
+	r.Contains(diffOut.String(), "+Jeff Winger")
+
+	// Undo single file with explicit session.
+	var undoOut bytes.Buffer
+	r.NoError(runUndo([]string{"--session", "sess_greendale", "--file", notePath}, &undoOut))
+	r.Contains(undoOut.String(), "Restored")
+
+	restored, err := os.ReadFile(notePath)
+	r.NoError(err)
+	r.Equal("Troy Barnes\nAbed Nadir\n", string(restored))
+
+	// Explicit missing session fails cleanly.
+	r.Error(runUndo([]string{"--session", "sess_missing"}, &bytes.Buffer{}))
+}
+
+func TestRunSessionsSearchAndExportSubcommands(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	sessStore, err := session.Open(filepath.Join(home, "data", "sessions.db"))
+	r.NoError(err)
+
+	_, err = sessStore.CreateSession("sess_active", "/tmp/greendale", "")
+	r.NoError(err)
+	_, err = sessStore.CreateSession("sess_archived", "/tmp/greendale", "")
+	r.NoError(err)
+	r.NoError(sessStore.Archive("sess_archived"))
+
+	for _, ev := range []agent.ConversationEvent{
+		{Kind: agent.EventUserMessage, Content: "find paintball rules"},
+		{Kind: agent.EventToolCall, ToolID: "tc_1", ToolName: "suggest_command", ToolArgs: `{"command":"grep -rn paintball .","danger":"low","confidence":"high"}`},
+	} {
+		payload, mErr := ev.MarshalPayload()
+		r.NoError(mErr)
+		r.NoError(sessStore.AppendEvent("sess_active", string(ev.Kind), payload))
+	}
+
+	evArch, err := (agent.ConversationEvent{Kind: agent.EventUserMessage, Content: "archived blanket fort plan"}).MarshalPayload()
+	r.NoError(err)
+	r.NoError(sessStore.AppendEvent("sess_archived", string(agent.EventUserMessage), evArch))
+	r.NoError(sessStore.Close())
+
+	// sessions without --all hides archived; with --all includes archived.
+	var sessOut bytes.Buffer
+	r.NoError(runSessions([]string{"--limit", "10"}, &sessOut))
+	r.Contains(sessOut.String(), "sess_active")
+	r.NotContains(sessOut.String(), "sess_archived")
+
+	sessOut.Reset()
+	r.NoError(runSessions([]string{"--all"}, &sessOut))
+	r.Contains(sessOut.String(), "sess_active")
+	r.Contains(sessOut.String(), "sess_archived")
+	r.Contains(sessOut.String(), "[archived]")
+
+	// search supports interspersed --limit after positional query.
+	var searchOut bytes.Buffer
+	r.NoError(runSearch([]string{"paintball", "--limit", "5"}, &searchOut))
+	r.Contains(searchOut.String(), "sess_active")
+	r.Contains(searchOut.String(), "paintball")
+
+	// export supports both md and sh with interspersed --format.
+	var expMD bytes.Buffer
+	r.NoError(runExport([]string{"sess_active", "--format", "md"}, &expMD))
+	r.Contains(expMD.String(), "# Session sess_active")
+	r.Contains(expMD.String(), "grep -rn paintball .")
+
+	var expSH bytes.Buffer
+	r.NoError(runExport([]string{"--format", "sh", "sess_active"}, &expSH))
+	r.Contains(expSH.String(), "#!/usr/bin/env bash")
+	r.Contains(expSH.String(), "grep -rn paintball .")
+
+	r.Error(runExport([]string{"sess_active", "--format", "xml"}, &bytes.Buffer{}))
+	r.Error(runSearch(nil, &bytes.Buffer{}))
+}
+
+func TestResolvePipeInputAndHeadlessCLI(t *testing.T) {
+	r := require.New(t)
+
+	// Non-TTY stdin triggers pipe mode unless --hook is true.
+	pipeFile := filepath.Join(t.TempDir(), "stdin.txt")
+	oversized := strings.Repeat("a", maxPipeStdinBytes+100)
+	r.NoError(os.WriteFile(pipeFile, []byte(oversized), 0o600))
+
+	f, err := os.Open(pipeFile)
+	r.NoError(err)
+	defer func() {
+		_ = f.Close()
+	}()
+
+	isPipe, text, err := resolvePipeInput(false, false, false, false, f)
+	r.NoError(err)
+	r.True(isPipe)
+	r.Len(text, maxPipeStdinBytes+4)
+
+	_, err = f.Seek(0, io.SeekStart)
+	r.NoError(err)
+	isPipeHook, hookText, err := resolvePipeInput(false, false, false, true, f)
+	r.NoError(err)
+	r.False(isPipeHook)
+	r.Empty(hookText)
+
+	// End-to-end runInlineWithIO with piped stdin, --json, and --exec.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch mode {
+		case "danger":
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf ./greendale\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		default:
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Counting lines.\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"printf 'pop pop'\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	// Piped stdin (non-TTY) auto-enables pipe mode and emits --json output.
+	stdinPath := filepath.Join(t.TempDir(), "piped.log")
+	r.NoError(os.WriteFile(stdinPath, []byte("ERROR Troy dropped the beaker\n"), 0o600))
+	inFile, err := os.Open(stdinPath)
+	r.NoError(err)
+	defer func() {
+		_ = inFile.Close()
+	}()
+
+	var jsonBuf bytes.Buffer
+	r.NoError(runInlineWithIO([]string{
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "abed-model",
+		"--json",
+		"summarize",
+	}, inFile, &jsonBuf))
+
+	var decoded headless.Result
+	r.NoError(json.Unmarshal(jsonBuf.Bytes(), &decoded))
+	r.Equal("printf 'pop pop'", decoded.Command)
+	r.Equal("low", decoded.Danger)
+	r.False(decoded.Executed)
+
+	// -x executes low-danger command and writes stdout.
+	_, err = inFile.Seek(0, io.SeekStart)
+	r.NoError(err)
+	var execBuf bytes.Buffer
+	r.NoError(runInlineWithIO([]string{
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "abed-model",
+		"-x",
+		"run it",
+	}, inFile, &execBuf))
+	r.Equal("pop pop\n", execBuf.String())
+
+	// -x refuses AST-escalated high-danger command without --yolo.
+	mode = "danger"
+	_, err = inFile.Seek(0, io.SeekStart)
+	r.NoError(err)
+	err = runInlineWithIO([]string{
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "abed-model",
+		"-x",
+		"wipe it",
+	}, inFile, &bytes.Buffer{})
+	r.Error(err)
+	r.Contains(err.Error(), "refusing to execute high-danger command")
 }

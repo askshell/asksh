@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -43,8 +44,9 @@ type ConversationEvent struct {
 	IsError      bool                `json:"is_error,omitempty"`
 	SkillName    string              `json:"skill_name,omitempty"`
 	SkillArgs    string              `json:"skill_args,omitempty"`
-	Command      string              `json:"command,omitempty"`
-	EditPreview  *tools.EditPreview  `json:"-"`
+	Command      string                       `json:"command,omitempty"`
+	Preflight    *permissions.PreflightReport `json:"preflight,omitempty"`
+	EditPreview  *tools.EditPreview           `json:"-"`
 	WritePreview *tools.WritePreview `json:"-"`
 	ShellPreview []string            `json:"-"`
 	ExitCode     *int                `json:"-"`
@@ -63,12 +65,31 @@ func (e ConversationEvent) IsAPIContent() bool {
 
 // SuggestedCommand represents a structured command suggestion emitted by suggest_command.
 type SuggestedCommand struct {
-	Command         string `json:"command"`
-	Description     string `json:"description"`
-	Danger          string `json:"danger"`
-	DangerNotes     string `json:"danger_notes"`
-	Confidence      string `json:"confidence"`
-	ConfidenceNotes string `json:"confidence_notes"`
+	Command         string                       `json:"command"`
+	Description     string                       `json:"description"`
+	Danger          string                       `json:"danger"`
+	DangerNotes     string                       `json:"danger_notes"`
+	Confidence      string                       `json:"confidence"`
+	ConfidenceNotes string                       `json:"confidence_notes"`
+	Preflight       *permissions.PreflightReport `json:"preflight,omitempty"`
+}
+
+// ApplyPreflight merges an AST preflight report into sc, escalating Danger and DangerNotes when needed.
+func ApplyPreflight(sc SuggestedCommand, report permissions.PreflightReport) SuggestedCommand {
+	mergedDanger, astNotes := permissions.MergeDanger(sc.Danger, report)
+	sc.Danger = mergedDanger
+	if astNotes != "" {
+		existing := strings.TrimSpace(sc.DangerNotes)
+		switch {
+		case existing == "":
+			sc.DangerNotes = astNotes
+		case !strings.Contains(existing, astNotes):
+			sc.DangerNotes = existing + "; " + astNotes
+		}
+	}
+	reportCopy := report
+	sc.Preflight = &reportCopy
+	return sc
 }
 
 // IsDangerous reports whether the command's danger level requires confirmation.
@@ -98,7 +119,14 @@ func (e ConversationEvent) AsSuggestedCommand() (SuggestedCommand, bool) {
 	if e.Kind != EventToolCall || e.ToolName != "suggest_command" {
 		return SuggestedCommand{}, false
 	}
-	return ParseSuggestedCommand(e.ToolArgs)
+	sc, ok := ParseSuggestedCommand(e.ToolArgs)
+	if !ok {
+		return SuggestedCommand{}, false
+	}
+	if e.Preflight != nil {
+		sc = ApplyPreflight(sc, *e.Preflight)
+	}
+	return sc, true
 }
 
 // MarshalPayload serializes an event's JSON payload for SQLite persistence.

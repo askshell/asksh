@@ -31,17 +31,17 @@ const (
 
 // RiskFinding describes a single AST-verified safety rule hit.
 type RiskFinding struct {
-	Rule   string
-	Reason string
-	Level  RiskLevel
+	Rule   string    `json:"rule"`
+	Reason string    `json:"reason"`
+	Level  RiskLevel `json:"level"`
 }
 
 // PreflightReport summarizes AST-verified risks and expanded file targets for a shell command.
 type PreflightReport struct {
-	Level            RiskLevel
-	Findings         []RiskFinding
-	ExpandedTargets  []string
-	TruncatedTargets bool
+	Level            RiskLevel     `json:"level"`
+	Findings         []RiskFinding `json:"findings,omitempty"`
+	ExpandedTargets  []string      `json:"expanded_targets,omitempty"`
+	TruncatedTargets bool          `json:"truncated_targets,omitempty"`
 }
 
 // AnalyzeCommand parses command with a Bash syntax AST and reports destructive patterns and expanded file targets.
