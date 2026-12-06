@@ -115,7 +115,10 @@ CREATE TABLE IF NOT EXISTS metadata (
 	if _, err := db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(session_id UNINDEXED, event_id UNINDEXED, kind UNINDEXED, text);`); err != nil {
 		return fmt.Errorf("migrating events_fts virtual table: %w", err)
 	}
-	return backfillEventsFTS(db)
+	if err := backfillEventsFTS(db); err != nil {
+		return err
+	}
+	return migrateTelemetry(db)
 }
 
 // backfillEventsFTS indexes any existing events rows not yet present in events_fts.

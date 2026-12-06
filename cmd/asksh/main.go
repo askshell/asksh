@@ -26,6 +26,7 @@ import (
 	"github.com/rselbach/asksh/internal/setup"
 	"github.com/rselbach/asksh/internal/shellinit"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/telemetry"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/tui"
 	"github.com/rselbach/asksh/internal/updater"
@@ -65,6 +66,10 @@ func run(args []string) error {
 			return runUpdate(args[1:])
 		case "inline":
 			return runInline(args[1:])
+		case "record":
+			return runRecord(args[1:])
+		case "fix":
+			return runFix(args[1:])
 		case "undo":
 			return runUndo(args[1:], os.Stdout)
 		case "diff":
@@ -86,6 +91,8 @@ func printUsage() {
 Usage:
   asksh [flags] [prompt...]                   Launch inline or headless pipe assistant
   asksh inline [flags] [prompt...]            Launch inline or headless pipe assistant
+  asksh fix [--last] [flags...]               Diagnose and fix the last failed shell command
+  asksh record [flags]                        Record a shell command execution event
   asksh undo [--session id] [--file path]     Restore snapshotted files from a session
   asksh diff [--session id]                   Show diffs for snapshotted files in a session
   asksh sessions [--all] [--limit N]          List recorded sessions
@@ -101,6 +108,7 @@ Flags:
   --api-key string    API key (overrides config / ASKSH_API_KEY)
   --model string      Model ID or alias (overrides config / ASKSH_MODEL)
   --config string     Path to config.toml
+  --buffer string     Current shell line buffer for mid-buffer assist
   --yolo              Auto-approve all tool calls without asking
   -p, --pipe          Run non-interactively in pipe mode
   -x, --exec          Execute suggested command non-interactively (refuses high danger without --yolo)
@@ -435,6 +443,121 @@ func runExport(args []string, w io.Writer) error {
 	return nil
 }
 
+func runRecord(args []string) error {
+	fs := flag.NewFlagSet("record", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		shellName  string
+		exitCode   int
+		durationMS int64
+		command    string
+		stderrTail string
+	)
+	fs.StringVar(&shellName, "shell", "", "")
+	fs.IntVar(&exitCode, "exit", 0, "")
+	fs.Int64Var(&durationMS, "duration", 0, "")
+	fs.StringVar(&command, "cmd", "", "")
+	fs.StringVar(&stderrTail, "stderr", "", "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh record --shell <shell> --exit <code> --duration <ms> --cmd <command> [--stderr <tail>]")
+	}
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	if shellName == "" {
+		shellName = detectShell()
+	}
+
+	cwd, _ := os.Getwd()
+	vcsRoot := paths.VCSRoot(cwd)
+	amb := telemetry.Collect(cwd, vcsRoot)
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	defer func() {
+		_ = sessStore.Close()
+	}()
+
+	return sessStore.RecordShellEvent(session.ShellEvent{
+		TS:          time.Now(),
+		Shell:       shellName,
+		CWD:         cwd,
+		VCSRoot:     vcsRoot,
+		Command:     command,
+		ExitCode:    exitCode,
+		DurationMS:  durationMS,
+		StderrTail:  truncateStderrTail(stderrTail, 4096),
+		ContextJSON: amb.JSON(),
+	})
+}
+
+func truncateStderrTail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && (s[start]&0xc0) == 0x80 {
+		start++
+	}
+	return s[start:]
+}
+
+func runFix(args []string) error {
+	return runFixWithIO(args, os.Stdin, os.Stdout)
+}
+
+func runFixWithIO(args []string, stdin *os.File, stdout io.Writer) error {
+	cleanArgs := stripFixLastFlag(args)
+	cwd, _ := os.Getwd()
+	vcsRoot := paths.VCSRoot(cwd)
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	failed, err := sessStore.LastFailedShellEvent(cwd, vcsRoot)
+	_ = sessStore.Close()
+	if err != nil {
+		return err
+	}
+	if failed == nil {
+		_, _ = fmt.Fprintln(stdout, "No failed command recorded.")
+		return nil
+	}
+
+	prompt := session.FormatFixPrompt(*failed, "")
+	return runInlineWithIO(append(cleanArgs, prompt), stdin, stdout)
+}
+
+func stripFixLastFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	expectValue := false
+	for i, arg := range args {
+		if expectValue {
+			out = append(out, arg)
+			expectValue = false
+			continue
+		}
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		switch arg {
+		case "--last", "-last", "--last=true", "-last=true", "--last=false", "-last=false":
+			continue
+		case "--base-url", "-base-url", "--api-key", "-api-key", "--model", "-model", "--config", "-config", "--buffer", "-buffer":
+			expectValue = true
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 func runInline(args []string) error {
 	return runInlineWithIO(args, os.Stdin, os.Stdout)
 }
@@ -449,6 +572,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		apiKey     string
 		model      string
 		configPath string
+		buffer     string
 		yolo       bool
 		verbose    bool
 		pipeMode   bool
@@ -461,6 +585,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	fs.StringVar(&apiKey, "api-key", "", "")
 	fs.StringVar(&model, "model", "", "")
 	fs.StringVar(&configPath, "config", "", "")
+	fs.StringVar(&buffer, "buffer", "", "")
 	fs.BoolVar(&yolo, "yolo", false, "")
 	fs.BoolVar(&verbose, "verbose", false, "")
 	fs.BoolVar(&verbose, "v", false, "")
@@ -470,7 +595,8 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	fs.BoolVar(&execMode, "x", false, "")
 	fs.BoolVar(&jsonOut, "json", false, "")
 
-	if err := fs.Parse(args); err != nil {
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
 
@@ -619,6 +745,19 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 
 	snapshotStore := tools.NewSnapshotStore(filepath.Join(paths.SnapshotsDir(), sessionID))
 
+	amb := telemetry.Collect(cwd, vcsRoot)
+	var recentCommands, lastFailure string
+	if recent, recErr := sessStore.RecentShellEvents(cwd, vcsRoot, 10); recErr != nil {
+		logger.Printf("recent shell events error: %v", recErr)
+	} else {
+		recentCommands = session.FormatRecentShellEvents(recent)
+	}
+	if failed, failErr := sessStore.LastFailedShellEvent(cwd, vcsRoot); failErr != nil {
+		logger.Printf("last failed shell event error: %v", failErr)
+	} else if failed != nil {
+		lastFailure = session.FormatRecentShellEvents([]session.ShellEvent{*failed})
+	}
+
 	sysCWD := ""
 	if cfg.Opening.ShouldSendCWD() {
 		sysCWD = cwd
@@ -629,11 +768,18 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		Shell:          userShell,
 		CWD:            sysCWD,
 		LastCommand:    lastCmd,
+		RecentCommands: recentCommands,
+		LastFailure:    lastFailure,
+		AmbientContext: amb.Format(),
+		CurrentBuffer:  buffer,
 		Skills:         skillSummaries,
 		SkillsOverflow: skillOverflow,
 	}
 
-	initialPrompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	initialPrompt := strings.TrimSpace(strings.Join(pos, " "))
+	if initialPrompt == "" && strings.TrimSpace(buffer) != "" {
+		initialPrompt = buildBufferAssistPrompt(buffer)
+	}
 	if pipeMode {
 		res, err := headless.Run(context.Background(), headless.Options{
 			Prompt:        initialPrompt,
@@ -734,6 +880,13 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 
 	emitShellResult(res, hook)
 	return nil
+}
+
+func buildBufferAssistPrompt(buffer string) string {
+	return fmt.Sprintf(
+		"Complete, improve, or explain the current shell command buffer (`%s`) and provide the resulting command via `suggest_command`.",
+		strings.TrimSpace(buffer),
+	)
 }
 
 func emitShellResult(res tui.Result, hook bool) {

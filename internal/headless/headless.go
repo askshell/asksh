@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/config"
@@ -186,6 +187,20 @@ func (r *runner) drive(ctx context.Context, prompt string) error {
 			eff := pending[0]
 			pending = pending[1:]
 
+			if eff.Kind == agent.EffectExecuteTool {
+				batch := []agent.PendingToolCall{eff.Tool}
+				for len(pending) > 0 && pending[0].Kind == agent.EffectExecuteTool {
+					batch = append(batch, pending[0].Tool)
+					pending = pending[1:]
+				}
+				next, err := r.executeToolBatch(ctx, batch)
+				if err != nil {
+					return err
+				}
+				pending = append(pending, next...)
+				continue
+			}
+
 			next, exited, err := r.handleEffect(ctx, eff)
 			if err != nil {
 				return err
@@ -243,9 +258,25 @@ func (r *runner) handleEffect(ctx context.Context, eff agent.Effect) ([]agent.Ef
 		return next, false, err
 
 	case agent.EffectExecuteTool:
-		r.toolCalls++
-		outcome := r.executeTool(ctx, eff.Tool)
-		return r.fsm.OnToolCompleted(eff.Tool.ID, outcome), false, nil
+		next, err := r.executeToolBatch(ctx, []agent.PendingToolCall{eff.Tool})
+		return next, false, err
+
+	case agent.EffectFix:
+		if r.opts.SessionStore == nil {
+			return nil, false, errors.New("session store is unavailable")
+		}
+		failed, err := r.opts.SessionStore.LastFailedShellEvent(r.fsm.WorkingDir, r.fsm.VCSRoot)
+		if err != nil {
+			return nil, false, err
+		}
+		if failed == nil {
+			r.fsm.Events = append(r.fsm.Events, agent.ConversationEvent{
+				Kind:    agent.EventOutOfBand,
+				Content: "No failed command recorded for this directory or repository.",
+			})
+			return nil, false, nil
+		}
+		return r.fsm.SubmitPrompt(session.FormatFixPrompt(*failed, eff.Args)), false, nil
 
 	case agent.EffectExit:
 		return nil, true, nil
@@ -253,6 +284,38 @@ func (r *runner) handleEffect(ctx context.Context, eff agent.Effect) ([]agent.Ef
 	default:
 		return nil, false, nil
 	}
+}
+
+func (r *runner) executeToolBatch(ctx context.Context, batch []agent.PendingToolCall) ([]agent.Effect, error) {
+	type toolResult struct {
+		id      string
+		outcome tools.Outcome
+	}
+
+	r.toolCalls += len(batch)
+	results := make([]toolResult, len(batch))
+	var wg sync.WaitGroup
+	for i, tc := range batch {
+		wg.Add(1)
+		go func(idx int, call agent.PendingToolCall) {
+			defer wg.Done()
+			results[idx] = toolResult{
+				id:      call.ID,
+				outcome: r.executeTool(ctx, call),
+			}
+		}(i, tc)
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var next []agent.Effect
+	for _, res := range results {
+		next = append(next, r.fsm.OnToolCompleted(res.id, res.outcome)...)
+	}
+	return next, nil
 }
 
 func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/headless"
+	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/updater"
@@ -310,4 +311,172 @@ func TestResolvePipeInputAndHeadlessCLI(t *testing.T) {
 	}, inFile, &bytes.Buffer{})
 	r.Error(err)
 	r.Contains(err.Error(), "refusing to execute high-danger command")
+}
+
+func TestRunRecordAndFixSubcommands(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	repoDir := filepath.Join(home, "greendale-repo")
+	r.NoError(os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755))
+	r.NoError(os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/rselbach/study-room\n"), 0o600))
+	t.Chdir(repoDir)
+
+	devNull, err := os.Open(os.DevNull)
+	r.NoError(err)
+	defer func() {
+		_ = devNull.Close()
+	}()
+
+	// Before any failure is recorded, asksh fix prints a clean message.
+	var emptyOut bytes.Buffer
+	r.NoError(runFixWithIO([]string{"--last"}, devNull, &emptyOut))
+	r.Contains(emptyOut.String(), "No failed command recorded.")
+
+	// Record a failed command and a later successful command via asksh record.
+	r.NoError(runRecord([]string{
+		"--shell", "zsh",
+		"--exit", "2",
+		"--duration", "420",
+		"--cmd", "go test ./studyroom",
+		"--stderr", "undefined: TroyBarnes",
+	}))
+	r.NoError(runRecord([]string{
+		"--shell", "zsh",
+		"--exit", "0",
+		"--duration", "18",
+		"--cmd", "git status",
+	}))
+	// Blank command is ignored cleanly.
+	r.NoError(runRecord([]string{"--shell", "zsh", "--exit", "0", "--cmd", "   "}))
+
+	sessStore, err := session.Open(filepath.Join(home, "data", "sessions.db"))
+	r.NoError(err)
+	recent, err := sessStore.RecentShellEvents(repoDir, repoDir, 10)
+	r.NoError(err)
+	r.Len(recent, 2)
+	r.Equal("git status", recent[0].Command)
+	r.Contains(recent[0].ContextJSON, "rselbach/study-room")
+	r.Equal("go test ./studyroom", recent[1].Command)
+	r.NoError(sessStore.Close())
+
+	// asksh fix --last sends diagnosis prompt & telemetry context to LLM.
+	var seenSystem, seenUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, readErr := io.ReadAll(req.Body)
+		r.NoError(readErr)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				seenSystem = m.Content
+			case "user":
+				seenUser = m.Content
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"TroyBarnes is in package community.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_fix\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"go test ./...\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var fixOut bytes.Buffer
+	r.NoError(runFixWithIO([]string{
+		"--last",
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "abed-model",
+		"--json",
+	}, devNull, &fixOut))
+
+	r.Contains(seenSystem, "Ambient context:")
+	r.Contains(seenSystem, "vcs=git(rselbach/study-room)")
+	r.Contains(seenSystem, "Recent commands:")
+	r.Contains(seenSystem, "Last failure:")
+	r.Contains(seenUser, "go test ./studyroom")
+	r.Contains(seenUser, "exit code 2")
+	r.Contains(seenUser, "undefined: TroyBarnes")
+
+	var decoded headless.Result
+	r.NoError(json.Unmarshal(fixOut.Bytes(), &decoded))
+	r.Equal("go test ./...", decoded.Command)
+}
+
+func TestRunInlineBufferFlagAndTelemetryContext(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	workDir := filepath.Join(home, "greendale-study")
+	r.NoError(os.MkdirAll(filepath.Join(workDir, ".git"), 0o755))
+	r.NoError(os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), []byte("ref: refs/heads/rselbach/paintball\n"), 0o600))
+	t.Chdir(workDir)
+
+	r.NoError(runRecord([]string{
+		"--shell", "zsh",
+		"--exit", "1",
+		"--duration", "55",
+		"--cmd", "awk '{print $1}' missing.txt",
+		"--stderr", "cannot open file missing.txt",
+	}))
+
+	var seenSystem, seenUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, readErr := io.ReadAll(req.Body)
+		r.NoError(readErr)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				seenSystem = m.Content
+			case "user":
+				seenUser = m.Content
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_buf\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"awk '{print $1}' rosters.txt\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	devNull, err := os.Open(os.DevNull)
+	r.NoError(err)
+	defer func() {
+		_ = devNull.Close()
+	}()
+
+	var out bytes.Buffer
+	r.NoError(runInlineWithIO([]string{
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "abed-model",
+		"--buffer", "awk '{print $1}' ",
+		"--json",
+	}, devNull, &out))
+
+	r.Contains(seenSystem, "Mid-buffer mode:")
+	r.Contains(seenSystem, "Current shell buffer: awk '{print $1}' ")
+	r.Contains(seenSystem, "vcs=git(rselbach/paintball)")
+	r.Contains(seenSystem, "Recent commands:")
+	r.Contains(seenSystem, "Last failure:")
+	r.Contains(seenUser, "awk '{print $1}'")
+	r.Contains(seenUser, "suggest_command")
+
+	var decoded headless.Result
+	r.NoError(json.Unmarshal(out.Bytes(), &decoded))
+	r.Equal("awk '{print $1}' rosters.txt", decoded.Command)
 }

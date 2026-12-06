@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/rselbach/asksh/internal/agent"
@@ -734,4 +735,111 @@ func TestRunASTPreflightEscalatesDangerAndRefusesExec(t *testing.T) {
 	r.Equal(0, *resYolo.ExitCode)
 	_, statErr := os.Stat(filepath.Join(tmp, "paintball"))
 	r.ErrorIs(statErr, os.ErrNotExist)
+}
+
+func TestRunParallelReadOnlyBatchAndSerializedMutating(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	// Two dynamic skills with a file-based rendezvous barrier: both must execute
+	// concurrently in the same read-only batch or the barrier poll times out.
+	skillADir := filepath.Join(tmp, ".asksh", "skills", "barrier-a")
+	skillBDir := filepath.Join(tmp, ".asksh", "skills", "barrier-b")
+	r.NoError(os.MkdirAll(skillADir, 0o755))
+	r.NoError(os.MkdirAll(skillBDir, 0o755))
+
+	skillABody := fmt.Sprintf(`---
+name: barrier-a
+description: Rendezvous A
+---
+!`+"`touch %s/a.ready && i=0; while [ ! -f %s/b.ready ]; do i=$((i+1)); [ $i -gt 80 ] && exit 1; sleep 0.025; done; touch %s/a.done && echo troy-ready`"+`
+`, tmp, tmp, tmp)
+	skillBBody := fmt.Sprintf(`---
+name: barrier-b
+description: Rendezvous B
+---
+!`+"`touch %s/b.ready && i=0; while [ ! -f %s/a.ready ]; do i=$((i+1)); [ $i -gt 80 ] && exit 1; sleep 0.025; done; touch %s/b.done && echo abed-ready`"+`
+`, tmp, tmp, tmp)
+
+	r.NoError(os.WriteFile(filepath.Join(skillADir, "SKILL.md"), []byte(skillABody), 0o600))
+	r.NoError(os.WriteFile(filepath.Join(skillBDir, "SKILL.md"), []byte(skillBBody), 0o600))
+	reg := skills.Discover(tmp, "")
+
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, err := io.ReadAll(req.Body)
+		r.NoError(err)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn.Add(1) == 1 {
+			m1Cmd := fmt.Sprintf("test -f %s/a.done && test -f %s/b.done && test ! -f %s/m2.started && touch %s/m1.done && echo mut1-ok", tmp, tmp, tmp, tmp)
+			m2Cmd := fmt.Sprintf("touch %s/m2.started && test -f %s/m1.done && echo mut2-ok", tmp, tmp)
+			toolCalls := []map[string]any{
+				{"index": 0, "id": "call_a", "type": "function", "function": map[string]any{"name": "load_skill", "arguments": `{"name":"barrier-a"}`}},
+				{"index": 1, "id": "call_b", "type": "function", "function": map[string]any{"name": "load_skill", "arguments": `{"name":"barrier-b"}`}},
+				{"index": 2, "id": "call_m1", "type": "function", "function": map[string]any{"name": "execute_shell_command", "arguments": mustJSON(t, map[string]any{"command": m1Cmd})}},
+				{"index": 3, "id": "call_m2", "type": "function", "function": map[string]any{"name": "execute_shell_command", "arguments": mustJSON(t, map[string]any{"command": m2Cmd})}},
+			}
+			chunk, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"tool_calls": toolCalls}}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+
+		// Verify all 4 tool results arrive in tool_calls order.
+		var toolMsgs []llm.Message
+		for _, m := range body.Messages {
+			if m.Role == "tool" {
+				toolMsgs = append(toolMsgs, m)
+			}
+		}
+		r.Len(toolMsgs, 4)
+		r.Equal("call_a", toolMsgs[0].ToolCallID)
+		r.Contains(toolMsgs[0].Content, "troy-ready")
+		r.Equal("call_b", toolMsgs[1].ToolCallID)
+		r.Contains(toolMsgs[1].Content, "abed-ready")
+		r.Equal("call_m1", toolMsgs[2].ToolCallID)
+		r.Contains(toolMsgs[2].Content, "mut1-ok")
+		r.Equal("call_m2", toolMsgs[3].ToolCallID)
+		r.Contains(toolMsgs[3].Content, "mut2-ok")
+
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_done\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"echo study-room-ok\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "troy-model",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := Run(ctx, Options{
+		Prompt:     "run parallel read skills then serialized shell tools",
+		WorkingDir: tmp,
+		UserShell:  "sh",
+		Yolo:       true,
+		Config:     cfg,
+		Skills:     reg,
+		LLMClient:  llm.NewClient(),
+	})
+	r.NoError(err)
+	r.Equal(4, res.ToolCalls)
+	r.Equal("echo study-room-ok", res.Command)
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(b)
 }

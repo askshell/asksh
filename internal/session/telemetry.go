@@ -202,6 +202,23 @@ func FormatRecentShellEvents(events []ShellEvent) string {
 	return strings.Join(lines, "\n")
 }
 
+// FormatFixPrompt builds a diagnosis and fix prompt for a failed shell event.
+func FormatFixPrompt(ev ShellEvent, extra string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Diagnose and fix this failed shell command (exit code %d):\n\nCommand: `%s`", ev.ExitCode, ev.Command)
+	if ev.CWD != "" {
+		fmt.Fprintf(&b, "\nDirectory: %s", ev.CWD)
+	}
+	if stderr := strings.TrimSpace(ev.StderrTail); stderr != "" {
+		fmt.Fprintf(&b, "\nStderr:\n%s", stderr)
+	}
+	if extra = strings.TrimSpace(extra); extra != "" {
+		fmt.Fprintf(&b, "\nAdditional context: %s", extra)
+	}
+	b.WriteString("\n\nExplain briefly what went wrong and suggest the corrected command using `suggest_command`.")
+	return b.String()
+}
+
 func shellEventScope(cwd, vcsRoot string) (string, []any) {
 	switch {
 	case vcsRoot != "":

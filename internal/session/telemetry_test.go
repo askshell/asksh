@@ -323,12 +323,16 @@ func TestTelemetryNilStoreGuardsAndLazyMigration(t *testing.T) {
 	r.NoError(err)
 	r.Nil(failed)
 
-	// Verify store without explicit migrateTelemetry call still works lazily on fresh DB.
+	// Verify Open() eagerly creates shell_events via migrate(db).
 	store, err := Open(filepath.Join(t.TempDir(), "lazy.db"))
 	r.NoError(err)
 	defer func() {
 		r.NoError(store.Close())
 	}()
+
+	var tableName string
+	r.NoError(store.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='shell_events'`).Scan(&tableName))
+	r.Equal("shell_events", tableName)
 
 	got, err := store.RecentShellEvents("", "", 5)
 	r.NoError(err)

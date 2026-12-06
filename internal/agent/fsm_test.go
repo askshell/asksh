@@ -360,6 +360,10 @@ func TestWave1SlashCommands(t *testing.T) {
 			input:   "/export pdf",
 			wantOOB: "Unsupported export format",
 		},
+		"fix last failure": {
+			input:    "/fix",
+			wantKind: EffectFix,
+		},
 	}
 
 	for name, tc := range tests {
@@ -391,7 +395,7 @@ func TestWave1SlashCommands(t *testing.T) {
 		r.Empty(effs)
 		r.Len(fsm.Events, 1)
 		help := fsm.Events[0].Content
-		for _, cmd := range []string{"/diff", "/undo", "/sessions", "/resume", "/fork", "/export"} {
+		for _, cmd := range []string{"/diff", "/undo", "/fix", "/sessions", "/resume", "/fork", "/export"} {
 			r.Contains(help, cmd)
 		}
 	})

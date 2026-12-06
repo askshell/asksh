@@ -82,6 +82,7 @@ const (
 	EffectResumeSession
 	EffectForkSession
 	EffectExportSession
+	EffectFix
 )
 
 // Effect is a data-only side-effect command returned by FSM transitions for the driver to execute.
@@ -98,6 +99,7 @@ type Effect struct {
 	TargetPath string
 	SessionID  string
 	Format     string
+	Args       string
 }
 
 // FSM is the pure state machine controlling conversation turns, tool approvals, and commands.
@@ -230,6 +232,7 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 			"- `/model [name]` — switch model profile or set model ID",
 			"- `/diff [path]` — show diffs for files modified in this session",
 			"- `/undo [path]` — restore snapshotted file(s) from this session",
+			"- `/fix` — diagnose and fix the last failed shell command",
 			"- `/sessions` — list recent sessions",
 			"- `/resume [id]` — resume a previous session",
 			"- `/fork` — fork the current session into a new session",
@@ -324,6 +327,10 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		}
 		f.State = StateIdle
 		return []Effect{{Kind: EffectExportSession, Format: format}}
+
+	case "fix":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectFix, Args: args}}
 
 	default:
 		if f.Skills != nil {

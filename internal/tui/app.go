@@ -112,9 +112,8 @@ type Model struct {
 	streamCancel context.CancelFunc
 	streamCh     chan llm.StreamEvent
 
-	toolCancel  context.CancelFunc
-	toolPreview chan toolPreviewMsg
-	toolDoneCh  chan toolDoneMsg
+	toolCancels  map[string]context.CancelFunc
+	toolPreviews map[string]chan toolPreviewMsg
 }
 
 // NewModel creates a TUI Model ready for tea.NewProgram or headless testing.
@@ -125,6 +124,7 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 		{name: "model", description: "Switch model profile or set model ID"},
 		{name: "diff", description: "Show diffs for files modified in this session"},
 		{name: "undo", description: "Restore snapshotted file(s) from this session"},
+		{name: "fix", description: "Diagnose and fix the last failed shell command"},
 		{name: "sessions", description: "List recent sessions"},
 		{name: "resume", description: "Resume a previous session"},
 		{name: "fork", description: "Fork the current session into a new session"},
@@ -147,6 +147,8 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 		pushedEvents: min(fsm.ViewStart, len(fsm.Events)),
 		updateNotice: deps.UpdateNotice,
 		slashCmds:    cmds,
+		toolCancels:  make(map[string]context.CancelFunc),
+		toolPreviews: make(map[string]chan toolPreviewMsg),
 	}
 	return m
 }
@@ -228,10 +230,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 		}
-		return m, waitToolPreview(m.toolPreview)
+		if prevCh, ok := m.toolPreviews[msg.toolID]; ok {
+			return m, waitToolPreview(prevCh)
+		}
+		return m, nil
 
 	case toolDoneMsg:
-		m.toolCancel = nil
+		delete(m.toolCancels, msg.toolID)
+		delete(m.toolPreviews, msg.toolID)
 		effs := m.fsm.OnToolCompleted(msg.toolID, msg.outcome)
 		return m, tea.Batch(m.applyEffects(effs)...)
 
@@ -414,6 +420,7 @@ func (m *Model) updateSlashMatches() {
 
 func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 	var cmds []tea.Cmd
+	startedSpinner := false
 	for _, eff := range effects {
 		switch eff.Kind {
 		case agent.EffectPersistEvent:
@@ -455,6 +462,9 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 		case agent.EffectExportSession:
 			m.handleExportSessionEffect(eff.Format)
 
+		case agent.EffectFix:
+			cmds = append(cmds, m.handleFixEffect(eff.Args)...)
+
 		case agent.EffectSaveModel:
 			if m.deps.ConfigPath != "" {
 				_ = config.SaveModel(m.deps.ConfigPath, eff.Model)
@@ -482,17 +492,26 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 			m.streamGen++
 
 		case agent.EffectCancelTools:
-			if m.toolCancel != nil {
-				m.toolCancel()
-				m.toolCancel = nil
+			for id, cancel := range m.toolCancels {
+				cancel()
+				delete(m.toolCancels, id)
 			}
+			clear(m.toolPreviews)
 
 		case agent.EffectStartStream:
-			cmds = append(cmds, m.startStreamCmd(), tickSpinner())
+			cmds = append(cmds, m.startStreamCmd())
+			if !startedSpinner {
+				cmds = append(cmds, tickSpinner())
+				startedSpinner = true
+			}
 
 		case agent.EffectExecuteTool:
 			m.permCursor = 0
-			cmds = append(cmds, m.executeToolCmd(eff.Tool), tickSpinner())
+			cmds = append(cmds, m.executeToolCmd(eff.Tool))
+			if !startedSpinner {
+				cmds = append(cmds, tickSpinner())
+				startedSpinner = true
+			}
 
 		case agent.EffectExit:
 			m.exiting = true
@@ -773,6 +792,23 @@ func (m *Model) handleForkSessionEffect() {
 	m.appendOutOfBand(fmt.Sprintf("Forked session `%s` into `%s`.", oldID, newID))
 }
 
+func (m *Model) handleFixEffect(args string) []tea.Cmd {
+	if m.deps.SessionStore == nil {
+		m.appendOutOfBand("Session store is unavailable.")
+		return nil
+	}
+	failed, err := m.deps.SessionStore.LastFailedShellEvent(m.fsm.WorkingDir, m.fsm.VCSRoot)
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to look up failed command: %v", err))
+		return nil
+	}
+	if failed == nil {
+		m.appendOutOfBand("No failed command recorded for this directory or repository.")
+		return nil
+	}
+	return m.applyEffects(m.fsm.SubmitPrompt(session.FormatFixPrompt(*failed, args)))
+}
+
 func (m *Model) handleExportSessionEffect(format string) {
 	if m.deps.SessionStore == nil || m.deps.SessionID == "" {
 		m.appendOutOfBand("Session store is unavailable.")
@@ -867,93 +903,104 @@ func waitStreamMsg(gen int, ch <-chan llm.StreamEvent) tea.Cmd {
 }
 
 func (m *Model) executeToolCmd(tc agent.PendingToolCall) tea.Cmd {
-	if m.toolCancel != nil {
-		m.toolCancel()
+	if m.toolCancels == nil {
+		m.toolCancels = make(map[string]context.CancelFunc)
 	}
+	if m.toolPreviews == nil {
+		m.toolPreviews = make(map[string]chan toolPreviewMsg)
+	}
+	if prevCancel, exists := m.toolCancels[tc.ID]; exists {
+		prevCancel()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
-	m.toolCancel = cancel
+	m.toolCancels[tc.ID] = cancel
 	prevCh := make(chan toolPreviewMsg, 16)
 	doneCh := make(chan toolDoneMsg, 1)
-	m.toolPreview = prevCh
-	m.toolDoneCh = doneCh
+	m.toolPreviews[tc.ID] = prevCh
 
-	tracker := m.deps.FileTracker
-	snapshots := m.deps.SnapshotStore
-	histStore := m.deps.HistoryStore
+	deps := m.deps
 	skillReg := m.fsm.Skills
 	workDir := m.fsm.WorkingDir
-	sessStore := m.deps.SessionStore
-	sessID := m.deps.SessionID
-	userShell := m.deps.UserShell
 
 	go func() {
-		defer close(prevCh)
-		var out tools.Outcome
-		var args map[string]any
-		_ = json.Unmarshal([]byte(tc.ArgsJSON), &args)
-
-		switch tc.Name {
-		case "read_file":
-			p, _ := args["file_path"].(string)
-			offset := intArg(args, "offset", 0)
-			limit := intArg(args, "limit", 100)
-			out = tools.ReadFile(p, offset, limit, tracker)
-			if !out.IsError && sessStore != nil && sessID != "" && tracker != nil {
-				if raw, err := tracker.MarshalJSON(); err == nil {
-					_ = sessStore.SetMetadata(sessID, "file_tracker", string(raw))
-				}
-			}
-
-		case "edit_file":
-			p, _ := args["file_path"].(string)
-			oldS, _ := args["old_string"].(string)
-			newS, _ := args["new_string"].(string)
-			replaceAll, _ := args["replace_all"].(bool)
-			out = tools.EditFile(p, oldS, newS, replaceAll, tracker, snapshots)
-
-		case "write_file":
-			p, _ := args["file_path"].(string)
-			content, _ := args["content"].(string)
-			overwrite, _ := args["overwrite"].(bool)
-			out = tools.WriteFile(p, content, overwrite, tracker, snapshots)
-
-		case "shell_history":
-			q, _ := args["query"].(string)
-			limit := intArg(args, "limit", 10)
-			out = tools.SearchHistory(q, limit, histStore)
-
-		case "load_skill":
-			name, _ := args["name"].(string)
-			out = tools.LoadSkill(ctx, name, skillReg, workDir)
-
-		case "execute_shell_command":
-			cmdStr, _ := args["command"].(string)
-			dir, _ := args["dir"].(string)
-			sh, _ := args["shell"].(string)
-			if sh == "" {
-				sh = userShell
-			}
-			timeout := intArg(args, "timeout", 30)
-			out = tools.ExecuteShellStreaming(ctx, tools.ShellCall{
-				Command:     cmdStr,
-				Dir:         dir,
-				Shell:       sh,
-				TimeoutSecs: timeout,
-			}, func(lines []string) {
-				select {
-				case prevCh <- toolPreviewMsg{toolID: tc.ID, lines: lines}:
-				default:
-				}
-			})
-
-		default:
-			out = tools.Outcome{Content: fmt.Sprintf("Unknown tool: %s", tc.Name), IsError: true}
-		}
-
+		out := executeTUITool(ctx, tc, deps, skillReg, workDir, prevCh)
+		close(prevCh)
 		doneCh <- toolDoneMsg{toolID: tc.ID, outcome: out}
 	}()
 
 	return tea.Batch(waitToolDone(doneCh), waitToolPreview(prevCh))
+}
+
+func executeTUITool(
+	ctx context.Context,
+	tc agent.PendingToolCall,
+	deps Deps,
+	skillReg *skills.Registry,
+	workDir string,
+	prevCh chan<- toolPreviewMsg,
+) tools.Outcome {
+	var args map[string]any
+	_ = json.Unmarshal([]byte(tc.ArgsJSON), &args)
+
+	switch tc.Name {
+	case "read_file":
+		p, _ := args["file_path"].(string)
+		offset := intArg(args, "offset", 0)
+		limit := intArg(args, "limit", 100)
+		out := tools.ReadFile(p, offset, limit, deps.FileTracker)
+		if !out.IsError && deps.SessionStore != nil && deps.SessionID != "" && deps.FileTracker != nil {
+			if raw, err := deps.FileTracker.MarshalJSON(); err == nil {
+				_ = deps.SessionStore.SetMetadata(deps.SessionID, "file_tracker", string(raw))
+			}
+		}
+		return out
+
+	case "edit_file":
+		p, _ := args["file_path"].(string)
+		oldS, _ := args["old_string"].(string)
+		newS, _ := args["new_string"].(string)
+		replaceAll, _ := args["replace_all"].(bool)
+		return tools.EditFile(p, oldS, newS, replaceAll, deps.FileTracker, deps.SnapshotStore)
+
+	case "write_file":
+		p, _ := args["file_path"].(string)
+		content, _ := args["content"].(string)
+		overwrite, _ := args["overwrite"].(bool)
+		return tools.WriteFile(p, content, overwrite, deps.FileTracker, deps.SnapshotStore)
+
+	case "shell_history":
+		q, _ := args["query"].(string)
+		limit := intArg(args, "limit", 10)
+		return tools.SearchHistory(q, limit, deps.HistoryStore)
+
+	case "load_skill":
+		name, _ := args["name"].(string)
+		return tools.LoadSkill(ctx, name, skillReg, workDir)
+
+	case "execute_shell_command":
+		cmdStr, _ := args["command"].(string)
+		dir, _ := args["dir"].(string)
+		sh, _ := args["shell"].(string)
+		if sh == "" {
+			sh = deps.UserShell
+		}
+		timeout := intArg(args, "timeout", 30)
+		return tools.ExecuteShellStreaming(ctx, tools.ShellCall{
+			Command:     cmdStr,
+			Dir:         dir,
+			Shell:       sh,
+			TimeoutSecs: timeout,
+		}, func(lines []string) {
+			select {
+			case prevCh <- toolPreviewMsg{toolID: tc.ID, lines: lines}:
+			default:
+			}
+		})
+
+	default:
+		return tools.Outcome{Content: fmt.Sprintf("Unknown tool: %s", tc.Name), IsError: true}
+	}
 }
 
 func intArg(m map[string]any, key string, def int) int {

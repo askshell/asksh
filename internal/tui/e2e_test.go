@@ -352,6 +352,7 @@ func TestE2ERenderPreflightFindingsAndTargets(t *testing.T) {
 	for prefix, wantCmd := range map[string]string{
 		"/di": "diff",
 		"/un": "undo",
+		"/fi": "fix",
 		"/se": "sessions",
 		"/re": "resume",
 		"/fo": "fork",
@@ -362,4 +363,248 @@ func TestE2ERenderPreflightFindingsAndTargets(t *testing.T) {
 		r.NotEmpty(m.slashMatches, "prefix %s", prefix)
 		r.Equal(wantCmd, m.slashMatches[0].name, "prefix %s", prefix)
 	}
+}
+
+func TestE2EParallelReadOnlyToolsAndCancelBatch(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	skillADir := filepath.Join(tmp, ".asksh", "skills", "tui-barrier-a")
+	skillBDir := filepath.Join(tmp, ".asksh", "skills", "tui-barrier-b")
+	r.NoError(os.MkdirAll(skillADir, 0o755))
+	r.NoError(os.MkdirAll(skillBDir, 0o755))
+
+	skillABody := fmt.Sprintf("---\nname: tui-barrier-a\ndescription: TUI barrier A\n---\n!`touch %s/a.ready && i=0; while [ ! -f %s/b.ready ]; do i=$((i+1)); [ $i -gt 80 ] && exit 1; sleep 0.025; done; touch %s/a.done && echo greendale-a`\n", tmp, tmp, tmp)
+	skillBBody := fmt.Sprintf("---\nname: tui-barrier-b\ndescription: TUI barrier B\n---\n!`touch %s/b.ready && i=0; while [ ! -f %s/a.ready ]; do i=$((i+1)); [ $i -gt 80 ] && exit 1; sleep 0.025; done; touch %s/b.done && echo greendale-b`\n", tmp, tmp, tmp)
+	r.NoError(os.WriteFile(filepath.Join(skillADir, "SKILL.md"), []byte(skillABody), 0o600))
+	r.NoError(os.WriteFile(filepath.Join(skillBDir, "SKILL.md"), []byte(skillBBody), 0o600))
+	reg := skills.Discover(tmp, "")
+
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn.Add(1) == 1 {
+			shellArgs, _ := json.Marshal(map[string]any{
+				"command": fmt.Sprintf("test -f %s/a.done && test -f %s/b.done && echo tui-serialized-ok", tmp, tmp),
+			})
+			calls := []map[string]any{
+				{"index": 0, "id": "tui_a", "type": "function", "function": map[string]any{"name": "load_skill", "arguments": `{"name":"tui-barrier-a"}`}},
+				{"index": 1, "id": "tui_b", "type": "function", "function": map[string]any{"name": "load_skill", "arguments": `{"name":"tui-barrier-b"}`}},
+				{"index": 2, "id": "tui_s", "type": "function", "function": map[string]any{"name": "execute_shell_command", "arguments": string(shellArgs)}},
+			}
+			chunk, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"tool_calls": calls}}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+
+		var toolMsgs []llm.Message
+		for _, msg := range body.Messages {
+			if msg.Role == "tool" {
+				toolMsgs = append(toolMsgs, msg)
+			}
+		}
+		r.Len(toolMsgs, 3)
+		r.Equal("tui_a", toolMsgs[0].ToolCallID)
+		r.Contains(toolMsgs[0].Content, "greendale-a")
+		r.Equal("tui_b", toolMsgs[1].ToolCallID)
+		r.Contains(toolMsgs[1].Content, "greendale-b")
+		r.Equal("tui_s", toolMsgs[2].ToolCallID)
+		r.Contains(toolMsgs[2].Content, "tui-serialized-ok")
+
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tui_cmd\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"echo dean-pelton\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "e2e-model",
+		Yolo:    true,
+	}
+
+	fsm := agent.NewFSM(cfg, nil, reg, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{
+		InitialPrompt: "run parallel read tools in tui",
+		LLMClient:     llm.NewClient(),
+		UserShell:     "sh",
+		ResolvedAuthor: func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error) {
+			ep := cfg.ResolveModel(model)
+			key, err := ep.APIKey.Resolve(ctx)
+			return ep, key, err
+		},
+	})
+
+	runCommandsUntilIdleOrQuit(t, m, m.Init())
+	r.Equal(agent.StateIdle, m.fsm.State)
+	r.Empty(m.toolCancels)
+	r.Empty(m.toolPreviews)
+	sc, ok := m.fsm.LatestSuggestedCommand()
+	r.True(ok)
+	r.Equal("echo dean-pelton", sc.Command)
+
+	// Verify EffectCancelTools cancels every active tool in a parallel batch.
+	slowDirA := filepath.Join(tmp, ".asksh", "skills", "slow-a")
+	slowDirB := filepath.Join(tmp, ".asksh", "skills", "slow-b")
+	r.NoError(os.MkdirAll(slowDirA, 0o755))
+	r.NoError(os.MkdirAll(slowDirB, 0o755))
+	r.NoError(os.WriteFile(filepath.Join(slowDirA, "SKILL.md"), []byte(fmt.Sprintf("---\nname: slow-a\ndescription: Slow A\n---\n!`touch %s/slow-a.started && exec sleep 10`\n", tmp)), 0o600))
+	r.NoError(os.WriteFile(filepath.Join(slowDirB, "SKILL.md"), []byte(fmt.Sprintf("---\nname: slow-b\ndescription: Slow B\n---\n!`touch %s/slow-b.started && exec sleep 10`\n", tmp)), 0o600))
+	cancelReg := skills.Discover(tmp, "")
+
+	cancelFSM := agent.NewFSM(&config.Config{Model: "m", Yolo: true}, nil, cancelReg, tmp, "", "", nil, 0)
+	cancelModel := NewModel(cancelFSM, Deps{UserShell: "sh"})
+	cancelModel.fsm.SubmitPrompt("start slow batch")
+	cancelModel.fsm.OnToolCallsReady([]llm.ToolCall{
+		{ID: "slow_1", Type: "function", Function: llm.ToolCallFunction{Name: "load_skill", Arguments: `{"name":"slow-a"}`}},
+		{ID: "slow_2", Type: "function", Function: llm.ToolCallFunction{Name: "load_skill", Arguments: `{"name":"slow-b"}`}},
+	})
+	batchCmds := cancelModel.applyEffects(cancelModel.fsm.OnStreamDone())
+	r.Equal(agent.StateRunningTools, cancelModel.fsm.State)
+	r.Len(cancelModel.toolCancels, 2)
+
+	doneCh := make(chan tea.Msg, 8)
+	var launchCmd func(tea.Cmd)
+	launchCmd = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if b, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range b {
+					launchCmd(sub)
+				}
+				return
+			}
+			doneCh <- msg
+		}()
+	}
+	for _, c := range batchCmds {
+		launchCmd(c)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, errA := os.Stat(filepath.Join(tmp, "slow-a.started"))
+		_, errB := os.Stat(filepath.Join(tmp, "slow-b.started"))
+		if errA == nil && errB == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cancelModel.Update(keySpecial(tea.KeyEsc))
+	r.Equal(agent.StateIdle, cancelModel.fsm.State)
+	r.Empty(cancelModel.toolCancels)
+	r.Empty(cancelModel.toolPreviews)
+
+	// Both tool goroutines should exit quickly after cancellation.
+	var seenDone int
+	cancelDeadline := time.After(3 * time.Second)
+	for seenDone < 2 {
+		select {
+		case msg := <-doneCh:
+			if _, ok := msg.(toolDoneMsg); ok {
+				seenDone++
+			}
+		case <-cancelDeadline:
+			t.Fatalf("timed out waiting for cancelled parallel tools; got %d/2", seenDone)
+		}
+	}
+}
+
+func TestE2ESlashFix(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	sessStore, err := session.Open(filepath.Join(tmp, "sessions.db"))
+	r.NoError(err)
+	defer func() {
+		r.NoError(sessStore.Close())
+	}()
+	_, err = sessStore.CreateSession("sess-fix", tmp, "")
+	r.NoError(err)
+
+	// /fix with no recorded failure displays clean out-of-band notice.
+	fsm := agent.NewFSM(&config.Config{Model: "m"}, nil, nil, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{
+		SessionID:    "sess-fix",
+		SessionStore: sessStore,
+	})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.ed.SetValue("/fix")
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(agent.StateIdle, m.fsm.State)
+	r.Contains(m.View().Content, "No failed command recorded")
+
+	// Record a failed shell command and invoke /fix again.
+	r.NoError(sessStore.RecordShellEvent(session.ShellEvent{
+		TS:         time.Now(),
+		Shell:      "zsh",
+		CWD:        tmp,
+		Command:    "go test ./studyroom",
+		ExitCode:   1,
+		StderrTail: "undefined: InspectorSpacetime",
+	}))
+
+	var seenUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		for _, msg := range body.Messages {
+			if msg.Role == "user" {
+				seenUser = msg.Content
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Run the full package tests.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fix\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"go test ./...\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "e2e-model",
+	}
+	fsmFix := agent.NewFSM(cfg, nil, nil, tmp, "", "", nil, 0)
+	mFix := NewModel(fsmFix, Deps{
+		SessionID:    "sess-fix",
+		SessionStore: sessStore,
+		LLMClient:    llm.NewClient(),
+		ResolvedAuthor: func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error) {
+			ep := cfg.ResolveModel(model)
+			key, kErr := ep.APIKey.Resolve(ctx)
+			return ep, key, kErr
+		},
+	})
+	mFix.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	mFix.ed.SetValue("/fix")
+	_, cmd := mFix.Update(keySpecial(tea.KeyEnter))
+	runCommandsUntilIdleOrQuit(t, mFix, cmd)
+
+	r.Equal(agent.StateIdle, mFix.fsm.State)
+	r.Contains(seenUser, "go test ./studyroom")
+	r.Contains(seenUser, "exit code 1")
+	r.Contains(seenUser, "undefined: InspectorSpacetime")
+	sc, ok := mFix.fsm.LatestSuggestedCommand()
+	r.True(ok)
+	r.Equal("go test ./...", sc.Command)
 }
