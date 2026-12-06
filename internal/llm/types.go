@@ -43,6 +43,75 @@ type FunctionSchema struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 
+// Usage tracks token consumption and best-effort estimated cost for an LLM response.
+type Usage struct {
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     int
+	EstimatedCostUSD float64
+}
+
+// Provider identifies an upstream LLM API protocol.
+type Provider string
+
+const (
+	ProviderOpenAI    Provider = "openai"
+	ProviderAnthropic Provider = "anthropic"
+	ProviderGemini    Provider = "gemini"
+)
+
+// ParseProvider normalizes a provider string into a known Provider, defaulting to ProviderOpenAI when empty.
+func ParseProvider(s string) (Provider, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", string(ProviderOpenAI), "openai-compatible":
+		return ProviderOpenAI, nil
+	case string(ProviderAnthropic), "claude":
+		return ProviderAnthropic, nil
+	case string(ProviderGemini), "google":
+		return ProviderGemini, nil
+	default:
+		return "", fmt.Errorf("unknown provider %q", s)
+	}
+}
+
+// InferProvider guesses the Provider from model name and base URL when no explicit provider is configured.
+func InferProvider(model, baseURL string) Provider {
+	lowerURL := strings.ToLower(strings.TrimSpace(baseURL))
+	switch {
+	case strings.Contains(lowerURL, "anthropic.com"):
+		return ProviderAnthropic
+	case strings.Contains(lowerURL, "generativelanguage.googleapis.com"):
+		return ProviderGemini
+	}
+
+	lowerModel := strings.ToLower(strings.TrimSpace(model))
+	lowerModel = strings.TrimPrefix(lowerModel, "models/")
+	if _, after, ok := strings.Cut(lowerModel, "/"); ok {
+		// Preserve explicit OpenRouter-style vendor routing as OpenAI-compatible unless baseURL says otherwise.
+		if strings.HasPrefix(lowerModel, "anthropic/") || strings.HasPrefix(lowerModel, "google/") {
+			return ProviderOpenAI
+		}
+		lowerModel = after
+	}
+
+	switch {
+	case strings.HasPrefix(lowerModel, "claude-"):
+		return ProviderAnthropic
+	case strings.HasPrefix(lowerModel, "gemini-"):
+		return ProviderGemini
+	default:
+		return ProviderOpenAI
+	}
+}
+
+// Tier identifies a model capability and latency tier for heuristic routing.
+type Tier string
+
+const (
+	TierFast   Tier = "fast"
+	TierStrong Tier = "strong"
+)
+
 // ChatRequest is the input to Client.StreamChat.
 type ChatRequest struct {
 	Messages  []Message
@@ -58,6 +127,7 @@ const (
 	EventToolCallsReady
 	EventDone
 	EventError
+	EventUsage
 )
 
 // StreamEvent is emitted as SSE chunks arrive from the LLM endpoint.
@@ -65,6 +135,7 @@ type StreamEvent struct {
 	Kind      StreamEventKind
 	Text      string
 	ToolCalls []ToolCall
+	Usage     *Usage
 	Err       error
 }
 
