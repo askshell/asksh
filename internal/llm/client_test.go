@@ -142,3 +142,60 @@ func TestIsOpenCodeHost(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSystemPromptContextFields(t *testing.T) {
+	tests := map[string]struct {
+		ctx         SystemContext
+		wantContain []string
+		wantAbsent  []string
+	}{
+		"omits empty optional context sections": {
+			ctx: SystemContext{
+				OS:    "darwin",
+				Shell: "zsh",
+				CWD:   "/Users/troy/greendale",
+			},
+			wantContain: []string{"OS: darwin", "Shell: zsh", "Working directory: /Users/troy/greendale"},
+			wantAbsent:  []string{"Recent commands:", "Last failure:", "Ambient context:", "Mid-buffer mode:"},
+		},
+		"renders recent commands, last failure, and ambient context": {
+			ctx: SystemContext{
+				OS:             "linux",
+				Shell:          "bash",
+				RecentCommands: "git status\ngo test ./...",
+				LastFailure:    "git push origin main (exit 1)",
+				AmbientContext: "repo=greendale branch=rselbach/study-room",
+			},
+			wantContain: []string{
+				"Recent commands:\ngit status\ngo test ./...",
+				"Last failure:\ngit push origin main (exit 1)",
+				"Ambient context:\nrepo=greendale branch=rselbach/study-room",
+			},
+			wantAbsent: []string{"Mid-buffer mode:"},
+		},
+		"notes mid-buffer mode when CurrentBuffer is set": {
+			ctx: SystemContext{
+				OS:            "darwin",
+				Shell:         "zsh",
+				CurrentBuffer: `awk '{print $1}' | grep "troy"`,
+			},
+			wantContain: []string{
+				"Mid-buffer mode:",
+				`Current shell buffer: awk '{print $1}' | grep "troy"`,
+			},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			got := BuildSystemPrompt(tc.ctx)
+			for _, want := range tc.wantContain {
+				r.Contains(got, want)
+			}
+			for _, absent := range tc.wantAbsent {
+				r.NotContains(got, absent)
+			}
+		})
+	}
+}

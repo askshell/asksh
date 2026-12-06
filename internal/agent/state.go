@@ -228,16 +228,27 @@ func EventsToLLMMessages(events []ConversationEvent, maxChars int) []llm.Message
 			})
 
 		case EventToolResult:
-			m := llm.Message{
-				Role:       "tool",
-				ToolCallID: ev.ToolID,
-				Content:    ev.Content,
+			var toolMsgs []llm.Message
+			chars := 0
+			for i < len(events) && events[i].Kind == EventToolResult {
+				toolMsgs = append(toolMsgs, llm.Message{
+					Role:       "tool",
+					ToolCallID: events[i].ToolID,
+					Content:    events[i].Content,
+				})
+				chars += len(events[i].Content)
+				i++
+			}
+			if len(groups) > 0 {
+				last := groups[len(groups)-1].msgs
+				if len(last) == 1 && len(last[0].ToolCalls) > 0 {
+					toolMsgs = orderToolResults(last[0].ToolCalls, toolMsgs)
+				}
 			}
 			groups = append(groups, msgGroup{
-				msgs:  []llm.Message{m},
-				chars: len(ev.Content),
+				msgs:  toolMsgs,
+				chars: chars,
 			})
-			i++
 
 		default:
 			i++
@@ -274,4 +285,33 @@ func EventsToLLMMessages(events []ConversationEvent, maxChars int) []llm.Message
 		out = append(out, groups[idx].msgs...)
 	}
 	return out
+}
+
+// orderToolResults aligns consecutive tool_result messages with the preceding assistant tool_calls order
+// so parallel tool completions preserve deterministic OpenAI pairing.
+func orderToolResults(calls []llm.ToolCall, results []llm.Message) []llm.Message {
+	if len(results) <= 1 || len(calls) == 0 {
+		return results
+	}
+	byID := make(map[string][]llm.Message, len(results))
+	for _, msg := range results {
+		byID[msg.ToolCallID] = append(byID[msg.ToolCallID], msg)
+	}
+	ordered := make([]llm.Message, 0, len(results))
+	seen := make(map[string]bool, len(calls))
+	for _, tc := range calls {
+		if seen[tc.ID] {
+			continue
+		}
+		seen[tc.ID] = true
+		ordered = append(ordered, byID[tc.ID]...)
+		delete(byID, tc.ID)
+	}
+	for _, msg := range results {
+		if rem := byID[msg.ToolCallID]; len(rem) > 0 {
+			ordered = append(ordered, rem...)
+			delete(byID, msg.ToolCallID)
+		}
+	}
+	return ordered
 }

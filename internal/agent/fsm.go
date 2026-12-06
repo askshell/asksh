@@ -53,6 +53,7 @@ type PendingToolCall struct {
 	ID         string
 	Name       string
 	ArgsJSON   string
+	ReadOnly   bool
 	PermReq    permissions.Request
 	Rule       permissions.Rule
 	Summary    string
@@ -111,6 +112,7 @@ type FSM struct {
 	nextTimeoutID  uint64
 	Queue          []PendingToolCall
 	CurrentToolIdx int
+	InFlight       map[string]bool
 
 	// Dependencies injected for pure decision checks (read-only during Handle).
 	Config             *config.Config
@@ -153,6 +155,7 @@ func NewFSM(
 		Events:             events,
 		ViewStart:          viewStart,
 		ActiveModel:        activeModel,
+		InFlight:           make(map[string]bool),
 		Config:             cfg,
 		Permissions:        perms,
 		Skills:             reg,
@@ -258,6 +261,7 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		f.StreamingText = ""
 		f.Queue = nil
 		f.CurrentToolIdx = 0
+		f.InFlight = make(map[string]bool)
 		f.SessionFileAllowed = make(map[string]bool)
 		f.State = StateIdle
 		return []Effect{{Kind: EffectArchiveSession}}
@@ -460,6 +464,8 @@ func (f *FSM) Cancel() []Effect {
 			}
 		}
 		f.Queue = nil
+		f.CurrentToolIdx = 0
+		f.InFlight = make(map[string]bool)
 		f.State = StateIdle
 		effects = append(effects, Effect{Kind: EffectCancelTools})
 		return effects
@@ -497,6 +503,7 @@ func (f *FSM) OnToolCallsReady(calls []llm.ToolCall) []Effect {
 
 	f.Queue = nil
 	f.CurrentToolIdx = 0
+	f.InFlight = make(map[string]bool)
 
 	for _, tc := range calls {
 		ev := ConversationEvent{
@@ -580,6 +587,8 @@ func (f *FSM) OnStreamError(err error) []Effect {
 		}
 	}
 	f.Queue = nil
+	f.CurrentToolIdx = 0
+	f.InFlight = make(map[string]bool)
 	f.LastError = err.Error()
 	f.State = StateError
 	return effects
@@ -598,7 +607,7 @@ func (f *FSM) Retry() []Effect {
 
 // ResolvePermission handles user input for the currently prompted tool call.
 func (f *FSM) ResolvePermission(choice PermissionChoice) []Effect {
-	if f.State != StateAwaitingPermission || f.CurrentToolIdx >= len(f.Queue) {
+	if f.State != StateAwaitingPermission || f.CurrentToolIdx < 0 || f.CurrentToolIdx >= len(f.Queue) {
 		return nil
 	}
 	tc := &f.Queue[f.CurrentToolIdx]
@@ -619,17 +628,12 @@ func (f *FSM) ResolvePermission(choice PermissionChoice) []Effect {
 		return append(effects, f.advanceToolQueue()...)
 
 	case PermAllowOnce:
-		f.State = StateRunningTools
-		effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
-		return effects
+		// Dispatch without saving a rule.
 
 	case PermAllowFileSession:
 		if tc.PermReq.FilePath != "" {
 			f.SessionFileAllowed[tools.ResolveToolPath(tc.PermReq.FilePath)] = true
 		}
-		f.State = StateRunningTools
-		effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
-		return effects
 
 	case PermAlwaysAllowProject:
 		if f.ProjectPermPath != "" {
@@ -639,9 +643,6 @@ func (f *FSM) ResolvePermission(choice PermissionChoice) []Effect {
 				PermRule: tc.Rule,
 			})
 		}
-		f.State = StateRunningTools
-		effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
-		return effects
 
 	case PermAlwaysAllowGlobal:
 		if f.GlobalPermPath != "" {
@@ -651,17 +652,21 @@ func (f *FSM) ResolvePermission(choice PermissionChoice) []Effect {
 				PermRule: tc.Rule,
 			})
 		}
-		f.State = StateRunningTools
-		effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
-		return effects
+
+	default:
+		return nil
 	}
 
+	f.markInFlight(tc.ID)
+	f.State = StateRunningTools
+	f.CurrentToolIdx++
+	effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
 	return effects
 }
 
 // OnToolCompleted records the outcome of an executed tool and continues the queue or LLM turn.
 func (f *FSM) OnToolCompleted(toolID string, outcome tools.Outcome) []Effect {
-	var idx = -1
+	idx := -1
 	for i := range f.Queue {
 		if f.Queue[i].ID == toolID {
 			idx = i
@@ -674,6 +679,7 @@ func (f *FSM) OnToolCompleted(toolID string, outcome tools.Outcome) []Effect {
 
 	f.Queue[idx].Done = true
 	f.Queue[idx].Outcome = outcome
+	delete(f.InFlight, toolID)
 	eff := f.recordEvent(ConversationEvent{
 		Kind:         EventToolResult,
 		ToolID:       toolID,
@@ -688,14 +694,26 @@ func (f *FSM) OnToolCompleted(toolID string, outcome tools.Outcome) []Effect {
 	})
 
 	effects := []Effect{eff}
-	if idx == f.CurrentToolIdx {
-		f.CurrentToolIdx++
+	if len(f.InFlight) > 0 {
+		return effects
 	}
 	return append(effects, f.advanceToolQueue()...)
 }
 
+func (f *FSM) markInFlight(id string) {
+	if f.InFlight == nil {
+		f.InFlight = make(map[string]bool)
+	}
+	f.InFlight[id] = true
+}
+
 func (f *FSM) advanceToolQueue() []Effect {
+	if len(f.InFlight) > 0 {
+		return nil
+	}
+
 	var effects []Effect
+	batchStarted := false
 	for f.CurrentToolIdx < len(f.Queue) {
 		tc := &f.Queue[f.CurrentToolIdx]
 		if tc.Done {
@@ -704,10 +722,24 @@ func (f *FSM) advanceToolQueue() []Effect {
 		}
 
 		decision := f.checkPermission(*tc)
-		switch decision {
-		case permissions.Allow:
+		if decision == permissions.Allow && tc.ReadOnly {
+			batchStarted = true
+			f.markInFlight(tc.ID)
 			f.State = StateRunningTools
 			effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
+			f.CurrentToolIdx++
+			continue
+		}
+		if batchStarted {
+			return effects
+		}
+
+		switch decision {
+		case permissions.Allow:
+			f.markInFlight(tc.ID)
+			f.State = StateRunningTools
+			effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
+			f.CurrentToolIdx++
 			return effects
 
 		case permissions.Deny:
@@ -728,9 +760,14 @@ func (f *FSM) advanceToolQueue() []Effect {
 		}
 	}
 
+	if batchStarted {
+		return effects
+	}
+
 	// All queued tools completed; continue conversation with the LLM.
 	f.Queue = nil
 	f.CurrentToolIdx = 0
+	f.InFlight = make(map[string]bool)
 	f.StreamingText = ""
 	f.State = StateStreaming
 	return append(effects, Effect{Kind: EffectStartStream})
@@ -772,6 +809,7 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			ID:       tc.ID,
 			Name:     tc.Function.Name,
 			ArgsJSON: tc.Function.Arguments,
+			ReadOnly: true,
 			PermReq: permissions.Request{
 				Kind:      permissions.ToolRead,
 				FilePath:  p,
@@ -821,6 +859,7 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			ID:       tc.ID,
 			Name:     tc.Function.Name,
 			ArgsJSON: tc.Function.Arguments,
+			ReadOnly: true,
 			PermReq:  permissions.Request{Kind: permissions.ToolShellHistory},
 			Rule:     permissions.Rule{Tool: "ShellHistory"},
 			Summary:  fmt.Sprintf("search your shell history for %q", q),
@@ -838,6 +877,7 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			ID:       tc.ID,
 			Name:     tc.Function.Name,
 			ArgsJSON: tc.Function.Arguments,
+			ReadOnly: true,
 			PermReq: permissions.Request{
 				Kind:       permissions.ToolLoadSkill,
 				HasDynamic: hasDyn,
