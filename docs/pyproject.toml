@@ -1,0 +1,9 @@
+[project]
+name = "asksh-docs"
+version = "0.1.0"
+description = "asksh user documentation"
+requires-python = ">=3.11"
+dependencies = [
+  "mkdocs>=1.6,<2",
+  "mkdocs-material>=9.5",
+]

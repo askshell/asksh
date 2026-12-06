@@ -1,0 +1,101 @@
+site_name: asksh Docs
+site_description: User documentation for asksh, a standalone shell command assistant and control plane.
+
+repo_name: askshell/asksh
+repo_url: https://github.com/askshell/asksh
+edit_uri: edit/main/docs/docs/
+
+theme:
+  name: material
+  icon:
+    repo: octicons/mark-github-16
+    edit: octicons/pencil-16
+    view: octicons/eye-16
+    previous: octicons/arrow-left-16
+    next: octicons/arrow-right-16
+    top: octicons/arrow-up-16
+    menu: octicons/three-bars-16
+    close: octicons/x-16
+    search: octicons/search-16
+    share: octicons/link-16
+    alternate: octicons/moon-16
+  palette:
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: octicons/sun-16
+        name: Switch to light mode
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: octicons/moon-16
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.instant.prefetch
+    - navigation.instant.progress
+    - navigation.tracking
+    - navigation.path
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.tabs.link
+    - content.code.copy
+    - content.action.edit
+    - content.action.view
+
+plugins:
+  - search
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - admonition
+  - pymdownx.details
+  - tables
+  - pymdownx.keys
+  - attr_list
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Guide:
+      - Getting started: guide/getting-started.md
+      - Installation: guide/installation.md
+      - Basic usage: guide/basic-usage.md
+      - Shell integration: guide/shell-integration.md
+      - Headless and pipe mode: guide/headless-and-pipes.md
+      - Targets and dry-run sandbox: guide/targets-and-sandbox.md
+      - Runbooks, skills, and memory: guide/runbooks-skills-memory.md
+      - Background daemon: guide/daemon.md
+      - MCP servers: guide/mcp.md
+  - Supported platforms: support.md
+  - Configuration:
+      - Config: configuration/config.md
+      - Permissions: configuration/permissions.md
+      - Keybindings and slash commands: configuration/keybindings.md
+  - Reference:
+      - inline and fix: reference/inline.md
+      - setup, init, update, and version: reference/setup-and-init.md
+      - sessions, search, export, stats, undo, diff, and record: reference/sessions.md
+      - daemon, bg, watch, jobs, and prompt: reference/daemon.md
+      - run, runbooks, and memory: reference/runbooks-and-memory.md
+      - dry-run: reference/dry-run.md
+      - Paths and environment variables: reference/paths-and-env.md
+  - Uninstall: uninstall.md
