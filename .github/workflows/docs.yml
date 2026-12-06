@@ -1,0 +1,27 @@
+name: Trigger docs deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-docs-deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Trigger askshell/docs rebuild
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::DOCS_DISPATCH_TOKEN secret is not set. Create a fine-grained PAT with Contents: Read and write on askshell/docs and add it as DOCS_DISPATCH_TOKEN on askshell/asksh."
+            exit 1
+          fi
+          gh api repos/askshell/docs/dispatches \
+            --method POST \
+            -f event_type=docs-updated

@@ -2,6 +2,8 @@
 
 A standalone shell command assistant and control plane. Bind it to `?` / `Alt+?` in your shell, run it non-interactively in pipes, execute runbooks, target remote hosts or containers, dry-run risky commands in a sandbox, and run background/watch jobs via `askshd`.
 
+Full documentation: [docs.asksh.ai](https://docs.asksh.ai)
+
 ## Install
 
 ```sh
