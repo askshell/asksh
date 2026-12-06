@@ -821,3 +821,91 @@ func TestFSMDelegatesPermissionAndReadOnlyToRegistry(t *testing.T) {
 	r.Equal("ring", pending.PermReq.MCPTool)
 	r.Equal("ring the Greendale bell", pending.Summary)
 }
+
+func TestFSMTargetCommandAndEnvPermissions(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	permFile := filepath.Join(tmp, ".asksh", "permissions.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(permFile), 0o755))
+	r.NoError(os.WriteFile(permFile, []byte(`
+[permissions]
+allow = ["Shell(docker ps)", "Read(README.md)"]
+
+[targets.prod]
+ask = ["Shell(docker ps)"]
+deny = ["Read(README.md)"]
+`), 0o600))
+
+	perms, err := permissions.NewResolver(tmp, "")
+	r.NoError(err)
+
+	fsm := NewFSM(&config.Config{Model: "sonnet"}, perms, nil, tmp, "", "", nil, 0)
+	r.Equal("local", fsm.ActiveTargetURI())
+	r.Equal("", fsm.TargetEnv)
+
+	// /target with no arguments reports active target.
+	effs := fsm.SubmitPrompt("/target")
+	r.Empty(effs)
+	r.Equal(StateIdle, fsm.State)
+	r.Contains(fsm.Events[len(fsm.Events)-1].Content, "Active target: `local`")
+
+	// Local target allows docker ps and README.md.
+	fsm.SubmitPrompt("check containers")
+	fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:       "tc_local",
+		Type:     "function",
+		Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"docker ps"}`},
+	}})
+	effs = fsm.OnStreamDone()
+	r.Equal(StateRunningTools, fsm.State)
+	r.Len(effs, 1)
+	r.Equal(EffectExecuteTool, effs[0].Kind)
+	fsm.OnToolCompleted("tc_local", tools.Outcome{Content: "ok"})
+	fsm.OnStreamDone()
+	r.Equal(StateIdle, fsm.State)
+
+	// Invalid /target URI leaves target unchanged and reports error out-of-band.
+	effs = fsm.SubmitPrompt("/target ftp://greendale.edu")
+	r.Empty(effs)
+	r.Equal("local", fsm.ActiveTargetURI())
+	r.Contains(fsm.Events[len(fsm.Events)-1].Content, "Invalid target")
+
+	// Switch to prod SSH target.
+	effs = fsm.SubmitPrompt("/target ssh://troy@greendale.edu?env=prod")
+	r.Len(effs, 1)
+	r.Equal(EffectSetTarget, effs[0].Kind)
+	r.Equal("ssh://troy@greendale.edu?env=prod", fsm.TargetURI)
+	r.Equal("prod", fsm.TargetEnv)
+	r.Contains(fsm.Events[len(fsm.Events)-1].Content, "Switched target to `ssh://troy@greendale.edu?env=prod`")
+
+	// Under prod, docker ps now asks and README.md is denied.
+	fsm.SubmitPrompt("check prod")
+	fsm.OnToolCallsReady([]llm.ToolCall{
+		{
+			ID:       "tc_prod_read",
+			Type:     "function",
+			Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"README.md"}`},
+		},
+		{
+			ID:       "tc_prod_shell",
+			Type:     "function",
+			Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"docker ps"}`},
+		},
+	})
+	effs = fsm.OnStreamDone()
+	r.Equal(StateAwaitingPermission, fsm.State)
+	r.Len(effs, 1)
+	r.Equal(EffectPersistEvent, effs[0].Kind)
+	r.Equal(ResultDeniedByRules, effs[0].Event.Content)
+	pending, ok := fsm.CurrentPermissionTool()
+	r.True(ok)
+	r.Equal("tc_prod_shell", pending.ID)
+	r.Equal("prod", pending.PermReq.TargetEnv)
+	fsm.Cancel()
+
+	// Switch back to local.
+	effs = fsm.SubmitPrompt("/target local")
+	r.Len(effs, 1)
+	r.Equal("local", fsm.TargetURI)
+	r.Equal("", fsm.TargetEnv)
+}

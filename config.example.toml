@@ -5,13 +5,18 @@
 #   ASKSH_BASE_URL, ASKSH_API_KEY, ASKSH_MODEL, ASKSH_YOLO,
 #   ASKSH_SESSION_CONTINUE, ASKSH_HISTORY_FILE
 
-# OpenAI-compatible base URL (asksh appends /chat/completions).
+# Provider endpoint base URL (OpenAI-compatible, Anthropic, or Gemini).
 # Examples:
 #   OpenRouter: https://openrouter.ai/api/v1
 #   DeepSeek:   https://api.deepseek.com/v1
 #   OpenAI:     https://api.openai.com/v1
+#   Anthropic:  https://api.anthropic.com
+#   Gemini:     https://generativelanguage.googleapis.com
 #   Ollama:     http://localhost:11434/v1
 base_url = "https://openrouter.ai/api/v1"
+
+# Optional provider protocol ("openai", "anthropic", or "gemini"); auto-detected from base_url/model if omitted.
+# provider = "openai"
 
 # API key can be a literal string, an environment variable, or a command:
 api_key = { env = "OPENROUTER_API_KEY" }
@@ -35,14 +40,14 @@ session_continue = "1h"
 # HTTP-Referer = "https://greendale.edu"
 # X-Title = "asksh"
 
-# Optional extra JSON fields merged into the chat-completions request body.
+# Optional extra JSON fields merged into the request body.
 # [body]
 # temperature = 0.2
 
 [capabilities]
 # Search native shell history (~/.zsh_history, ~/.bash_history, fish_history).
 enable_history_search = true
-# Allow read_file, edit_file, and write_file.
+# Allow read_file, edit_file, write_file, grep_files, and glob_files.
 enable_file_tools = true
 # Allow execute_shell_command.
 enable_command_execution = true
@@ -53,12 +58,28 @@ send_cwd = true
 # Include the most recent shell command in the system prompt.
 send_last_command = false
 
+# Opt-in automatic routing between fast and strong model aliases/IDs.
+[routing]
+enabled = false
+fast_model = "local"
+strong_model = "sonnet"
+
 # Named model profiles for quick switching via /model or `model = "<alias>"`.
 [[models]]
 alias = "sonnet"
 name = "Claude Sonnet via OpenRouter"
 description = "Balanced reasoning and speed"
 model = "anthropic/claude-sonnet-4"
+
+[[models]]
+alias = "claude-direct"
+name = "Anthropic Messages API"
+description = "Direct Anthropic endpoint"
+provider = "anthropic"
+tier = "strong"
+model = "claude-sonnet-4-20250514"
+base_url = "https://api.anthropic.com"
+api_key = { env = "ANTHROPIC_API_KEY" }
 
 [[models]]
 alias = "deepseek"
@@ -72,6 +93,21 @@ api_key = { env = "DEEPSEEK_API_KEY" }
 alias = "local"
 name = "Local Ollama"
 description = "Qwen 2.5 Coder on localhost"
+tier = "fast"
 model = "qwen2.5-coder:7b"
 base_url = "http://localhost:11434/v1"
 api_key = ""
+
+# External MCP servers (stdio or Streamable HTTP).
+# [[mcp_servers]]
+# name = "greendale"
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { NODE_ENV = "production" }
+#
+# [[mcp_servers]]
+# name = "remote-tools"
+# transport = "http"
+# url = "https://mcp.greendale.edu/mcp"
+# headers = { Authorization = "Bearer ${MCP_TOKEN}" }

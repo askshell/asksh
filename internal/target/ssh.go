@@ -90,6 +90,11 @@ func (t *SSHTarget) Env() string {
 	return t.EnvName
 }
 
+// IsLocal reports that SSHTarget executes on a remote host.
+func (t *SSHTarget) IsLocal() bool {
+	return false
+}
+
 // Exec runs call on the remote host via ssh -o BatchMode=yes.
 func (t *SSHTarget) Exec(ctx context.Context, call tools.ShellCall, onPreview func([]string)) tools.Outcome {
 	if t == nil || strings.TrimSpace(t.Host) == "" {

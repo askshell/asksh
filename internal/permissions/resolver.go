@@ -53,6 +53,7 @@ type Request struct {
 	MCPServer       string // for MCP
 	MCPTool         string // for MCP
 	TargetDir       string // directory whose permission hierarchy applies
+	TargetEnv       string // target environment name (e.g. "prod", "staging")
 	HasDynamic      bool   // for LoadSkill: true if skill embeds shell commands
 }
 
@@ -63,14 +64,20 @@ type ruleSection struct {
 }
 
 type tomlDoc struct {
-	Permissions ruleSection `toml:"permissions"`
+	Permissions ruleSection            `toml:"permissions"`
+	Targets     map[string]ruleSection `toml:"targets,omitempty"`
 }
 
-type loadedFile struct {
-	path  string
+type parsedRules struct {
 	allow []Rule
 	deny  []Rule
 	ask   []Rule
+}
+
+type loadedFile struct {
+	path    string
+	base    parsedRules
+	targets map[string]parsedRules
 }
 
 // Resolver evaluates tool permission requests against layered .asksh/permissions.toml files.
@@ -152,24 +159,43 @@ func loadRuleFile(path string) (loadedFile, bool, error) {
 		return out, nil
 	}
 
-	allow, err := parseSlice(doc.Permissions.Allow)
-	if err != nil {
-		return loadedFile{}, false, err
+	parseSection := func(sec ruleSection) (parsedRules, error) {
+		allow, err := parseSlice(sec.Allow)
+		if err != nil {
+			return parsedRules{}, err
+		}
+		deny, err := parseSlice(sec.Deny)
+		if err != nil {
+			return parsedRules{}, err
+		}
+		ask, err := parseSlice(sec.Ask)
+		if err != nil {
+			return parsedRules{}, err
+		}
+		return parsedRules{allow: allow, deny: deny, ask: ask}, nil
 	}
-	deny, err := parseSlice(doc.Permissions.Deny)
-	if err != nil {
-		return loadedFile{}, false, err
-	}
-	ask, err := parseSlice(doc.Permissions.Ask)
+
+	base, err := parseSection(doc.Permissions)
 	if err != nil {
 		return loadedFile{}, false, err
 	}
 
+	var targets map[string]parsedRules
+	if len(doc.Targets) > 0 {
+		targets = make(map[string]parsedRules, len(doc.Targets))
+		for envName, sec := range doc.Targets {
+			parsed, err := parseSection(sec)
+			if err != nil {
+				return loadedFile{}, false, err
+			}
+			targets[envName] = parsed
+		}
+	}
+
 	return loadedFile{
-		path:  path,
-		allow: allow,
-		deny:  deny,
-		ask:   ask,
+		path:    path,
+		base:    base,
+		targets: targets,
 	}, true, nil
 }
 
@@ -185,23 +211,38 @@ func (r *Resolver) Check(req Request) Decision {
 		return defaultDecision
 	}
 
+	env := strings.TrimSpace(req.TargetEnv)
 	for _, f := range r.files {
-		for _, rule := range f.ask {
-			if matchesRule(req, rule, true) {
-				return Ask
+		if env != "" {
+			if tr, ok := f.targets[env]; ok {
+				if dec, matched := evalRuleSection(req, tr); matched {
+					return dec
+				}
 			}
 		}
-		for _, rule := range f.deny {
-			if matchesRule(req, rule, true) {
-				return Deny
-			}
-		}
-		if allCoveredBy(req, f.allow) {
-			return Allow
+		if dec, matched := evalRuleSection(req, f.base); matched {
+			return dec
 		}
 	}
 
 	return defaultDecision
+}
+
+func evalRuleSection(req Request, rules parsedRules) (Decision, bool) {
+	for _, rule := range rules.ask {
+		if matchesRule(req, rule, true) {
+			return Ask, true
+		}
+	}
+	for _, rule := range rules.deny {
+		if matchesRule(req, rule, true) {
+			return Deny, true
+		}
+	}
+	if allCoveredBy(req, rules.allow) {
+		return Allow, true
+	}
+	return Ask, false
 }
 
 func matchesRule(req Request, rule Rule, prefixBare bool) bool {

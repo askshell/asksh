@@ -55,6 +55,11 @@ func (t *DockerTarget) Env() string {
 	return t.EnvName
 }
 
+// IsLocal reports that DockerTarget executes inside a remote container.
+func (t *DockerTarget) IsLocal() bool {
+	return false
+}
+
 // Exec runs call inside the Docker container via docker exec.
 func (t *DockerTarget) Exec(ctx context.Context, call tools.ShellCall, onPreview func([]string)) tools.Outcome {
 	if t == nil || strings.TrimSpace(t.Container) == "" {
@@ -154,6 +159,11 @@ func (t *K8sTarget) Env() string {
 		return ""
 	}
 	return t.EnvName
+}
+
+// IsLocal reports that K8sTarget executes inside a Kubernetes pod.
+func (t *K8sTarget) IsLocal() bool {
+	return false
 }
 
 // Exec runs call inside the Kubernetes pod via kubectl exec.

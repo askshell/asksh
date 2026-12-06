@@ -151,6 +151,7 @@ type SystemContext struct {
 	AmbientContext string
 	Memory         string
 	CurrentBuffer  string
+	Target         string
 	Skills         []skills.SkillSummary
 	SkillsOverflow []string
 }
@@ -178,6 +179,9 @@ func BuildSystemPrompt(ctx SystemContext) string {
 	}
 	if ctx.CWD != "" {
 		fmt.Fprintf(&b, "- Working directory: %s\n", ctx.CWD)
+	}
+	if ctx.Target != "" && ctx.Target != "local" {
+		fmt.Fprintf(&b, "- Target: %s\n", ctx.Target)
 	}
 	if ctx.LastCommand != "" {
 		fmt.Fprintf(&b, "- Last command: %s\n", ctx.LastCommand)

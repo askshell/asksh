@@ -57,6 +57,7 @@ type Target interface {
 	URI() string
 	Kind() Kind
 	Env() string
+	IsLocal() bool
 	Exec(ctx context.Context, call tools.ShellCall, onPreview func([]string)) tools.Outcome
 	ReadFile(ctx context.Context, path string, offset, limit int) tools.Outcome
 	WriteFile(ctx context.Context, path, content string, overwrite bool) tools.Outcome
@@ -188,6 +189,11 @@ func (t *LocalTarget) Env() string {
 		return ""
 	}
 	return t.EnvName
+}
+
+// IsLocal reports that LocalTarget executes on the local host.
+func (t *LocalTarget) IsLocal() bool {
+	return true
 }
 
 // Exec runs call locally via tools.ExecuteShellStreaming.

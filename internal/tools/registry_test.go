@@ -346,12 +346,13 @@ func TestRegistryPermissionsMapping(t *testing.T) {
 }
 
 func TestGrepFiles(t *testing.T) {
+	r := require.New(t)
 	root := t.TempDir()
 	mustWrite := func(rel string, data []byte) {
 		t.Helper()
 		full := filepath.Join(root, rel)
-		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
-		require.NoError(t, os.WriteFile(full, data, 0o600))
+		r.NoError(os.MkdirAll(filepath.Dir(full), 0o755))
+		r.NoError(os.WriteFile(full, data, 0o600))
 	}
 
 	mustWrite("study_group.txt", []byte("Troy Barnes\nAbed Nadir\nStudy Room[F]\n"))
@@ -465,12 +466,13 @@ func TestGrepFiles(t *testing.T) {
 }
 
 func TestGlobFiles(t *testing.T) {
+	r := require.New(t)
 	root := t.TempDir()
 	mustTouch := func(rel string) {
 		t.Helper()
 		full := filepath.Join(root, rel)
-		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
-		require.NoError(t, os.WriteFile(full, []byte("Greendale\n"), 0o600))
+		r.NoError(os.MkdirAll(filepath.Dir(full), 0o755))
+		r.NoError(os.WriteFile(full, []byte("Greendale\n"), 0o600))
 	}
 
 	mustTouch("z_last.go")
@@ -700,4 +702,88 @@ exit 1
 		out := reg.Execute(ctx, "command_help", `{"command":"slowcmd","mode":"help"}`, ExecEnv{})
 		r.True(out.IsError)
 	})
+}
+
+type stubRemoteTarget struct {
+	uri      string
+	env      string
+	files    map[string]string
+	execCall *ShellCall
+}
+
+func (s *stubRemoteTarget) URI() string   { return s.uri }
+func (s *stubRemoteTarget) Env() string   { return s.env }
+func (s *stubRemoteTarget) IsLocal() bool { return false }
+
+func (s *stubRemoteTarget) Exec(_ context.Context, call ShellCall, _ func([]string)) Outcome {
+	c := call
+	s.execCall = &c
+	code := 0
+	return Outcome{
+		Content:  "Exit code: 0\n\nstdout:\nremote ok from " + s.uri,
+		ExitCode: &code,
+	}
+}
+
+func (s *stubRemoteTarget) ReadFile(_ context.Context, path string, _, _ int) Outcome {
+	body, ok := s.files[path]
+	if !ok {
+		return Outcome{Content: "Error: file does not exist: " + path, IsError: true}
+	}
+	if body == "" {
+		return Outcome{Content: ""}
+	}
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%d\t%s", i+1, line)
+	}
+	return Outcome{Content: b.String()}
+}
+
+func (s *stubRemoteTarget) WriteFile(_ context.Context, path, content string, overwrite bool) Outcome {
+	if _, exists := s.files[path]; exists && !overwrite {
+		return Outcome{Content: "File already exists: " + path, IsError: true}
+	}
+	s.files[path] = content
+	return Outcome{Content: "Wrote " + path}
+}
+
+func TestRegistryRoutesToolsThroughRemoteTarget(t *testing.T) {
+	r := require.New(t)
+	reg := NewDefaultRegistry()
+
+	remote := &stubRemoteTarget{
+		uri: "ssh://troy@greendale.edu?env=prod",
+		env: "prod",
+		files: map[string]string{
+			"/srv/roster.txt": "Troy Barnes\nAbed Nadir\n",
+		},
+	}
+	env := ExecEnv{
+		WorkDir: t.TempDir(),
+		Target:  remote,
+	}
+
+	readOut := reg.Execute(context.Background(), "read_file", `{"file_path":"/srv/roster.txt"}`, env)
+	r.False(readOut.IsError)
+	r.Contains(readOut.Content, "1\tTroy Barnes")
+
+	editOut := reg.Execute(context.Background(), "edit_file", `{"file_path":"/srv/roster.txt","old_string":"Abed Nadir","new_string":"Annie Edison"}`, env)
+	r.False(editOut.IsError, editOut.Content)
+	r.NotNil(editOut.EditPreview)
+	r.Equal("Troy Barnes\nAnnie Edison\n", remote.files["/srv/roster.txt"])
+
+	writeOut := reg.Execute(context.Background(), "write_file", `{"file_path":"/srv/new.txt","content":"Pop pop!\n"}`, env)
+	r.False(writeOut.IsError, writeOut.Content)
+	r.Equal("Pop pop!\n", remote.files["/srv/new.txt"])
+
+	shellOut := reg.Execute(context.Background(), "execute_shell_command", `{"command":"uptime"}`, env)
+	r.False(shellOut.IsError)
+	r.Contains(shellOut.Content, "remote ok from ssh://troy@greendale.edu?env=prod")
+	r.NotNil(remote.execCall)
+	r.Empty(remote.execCall.Dir, "remote shell command should not inherit local WorkDir")
 }

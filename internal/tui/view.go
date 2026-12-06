@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/plan"
+	"github.com/rselbach/asksh/internal/sandbox"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -722,4 +724,81 @@ func indentLines(s, prefix string) string {
 		lines[i] = prefix + l
 	}
 	return strings.Join(lines, "\n")
+}
+
+func formatDryRunReport(command string, res sandbox.DryRunResult, runErr error) string {
+	const (
+		maxStreamBytes = 2048
+		maxStreamLines = 25
+		maxModFiles    = 20
+	)
+
+	kind := res.SandboxKind
+	if kind == "" {
+		kind = "sandbox"
+	}
+	cmd := res.Command
+	if cmd == "" {
+		cmd = command
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Dry-run** `%s` (`%s`, exit %d, %s)", cmd, kind, res.ExitCode, res.Duration.Round(time.Millisecond))
+	if res.Degraded {
+		b.WriteString(" — degraded")
+	}
+	if res.Note != "" {
+		fmt.Fprintf(&b, "\n- Note: %s", res.Note)
+	}
+	if runErr != nil {
+		fmt.Fprintf(&b, "\n- Error: %v", runErr)
+	}
+	if len(res.ModifiedFiles) == 0 {
+		b.WriteString("\n- Modified files: none")
+	} else {
+		shown := res.ModifiedFiles
+		extra := 0
+		if len(shown) > maxModFiles {
+			extra = len(shown) - maxModFiles
+			shown = shown[:maxModFiles]
+		}
+		fmt.Fprintf(&b, "\n- Modified files (%d): `%s`", len(res.ModifiedFiles), strings.Join(shown, "`, `"))
+		if extra > 0 {
+			fmt.Fprintf(&b, " (+%d more)", extra)
+		}
+	}
+
+	if out := boundPreviewText(res.Stdout, maxStreamBytes, maxStreamLines); out != "" {
+		b.WriteString("\n\nStdout:\n```\n" + out + "\n```")
+	}
+	if errOut := boundPreviewText(res.Stderr, maxStreamBytes, maxStreamLines); errOut != "" {
+		b.WriteString("\n\nStderr:\n```\n" + errOut + "\n```")
+	}
+	return b.String()
+}
+
+func boundPreviewText(s string, maxBytes, maxLines int) string {
+	trimmed := strings.TrimRight(s, "\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	truncated := false
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+		truncated = true
+	}
+	joined := strings.Join(lines, "\n")
+	if len(joined) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && (joined[cut]&0xc0) == 0x80 {
+			cut--
+		}
+		joined = joined[:cut]
+		truncated = true
+	}
+	if truncated {
+		joined += "\n... [truncated]"
+	}
+	return joined
 }

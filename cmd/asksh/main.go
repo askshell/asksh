@@ -18,6 +18,7 @@ import (
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
@@ -30,6 +31,7 @@ import (
 	"github.com/rselbach/asksh/internal/setup"
 	"github.com/rselbach/asksh/internal/shellinit"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/telemetry"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/tui"
@@ -92,6 +94,18 @@ func run(args []string) error {
 			return runMemory(args[1:], os.Stdout)
 		case "stats":
 			return runStats(args[1:], os.Stdout)
+		case "dry-run":
+			return runDryRun(args[1:], os.Stdout)
+		case "daemon":
+			return runDaemon(args[1:], os.Stdout)
+		case "bg":
+			return runBG(args[1:], os.Stdout)
+		case "watch":
+			return runWatch(args[1:], os.Stdout)
+		case "jobs":
+			return runJobs(args[1:], os.Stdout)
+		case "prompt":
+			return runPrompt(args[1:], os.Stdout)
 		}
 	}
 	return runInline(args)
@@ -104,6 +118,12 @@ Usage:
   asksh [flags] [prompt...]                   Launch inline or headless pipe assistant
   asksh inline [flags] [prompt...]            Launch inline or headless pipe assistant
   asksh fix [--last] [flags...]               Diagnose and fix the last failed shell command
+  asksh dry-run [--dir path] <command...>     Run a command in an ephemeral dry-run sandbox
+  asksh daemon <start|stop|status|serve>      Manage the askshd background daemon
+  asksh bg [--target uri] <prompt...>         Queue a background task on askshd
+  asksh watch --cmd <cmd> [--interval 5s]     Watch a command and diagnose failures via askshd
+  asksh jobs [list|logs <id>|cancel <id>]     Inspect or cancel askshd jobs
+  asksh prompt                                Print compact askshd status badge for shell prompts
   asksh record [flags]                        Record a shell command execution event
   asksh undo [--session id] [--file path]     Restore snapshotted files from a session
   asksh diff [--session id]                   Show diffs for snapshotted files in a session
@@ -124,6 +144,7 @@ Flags:
   --api-key string    API key (overrides config / ASKSH_API_KEY)
   --model string      Model ID or alias (overrides config / ASKSH_MODEL)
   --config string     Path to config.toml
+  --target string     Execution target URI (local, ssh://, docker://, k8s://)
   --buffer string     Current shell line buffer for mid-buffer assist
   --yolo              Auto-approve all tool calls without asking
   -p, --pipe          Run non-interactively in pipe mode
@@ -747,6 +768,31 @@ func runRecord(args []string) error {
 	cwd, _ := os.Getwd()
 	vcsRoot := paths.VCSRoot(cwd)
 	amb := telemetry.Collect(cwd, vcsRoot)
+	now := time.Now()
+	tail := truncateStderrTail(stderrTail, 4096)
+	ctxJSON := amb.JSON()
+
+	sockPath := paths.DaemonSocketPath()
+	if _, statErr := os.Stat(sockPath); statErr == nil {
+		client := daemon.NewClient(sockPath)
+		sendCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		sendErr := client.SendTelemetry(sendCtx, daemon.TelemetryPayload{
+			Shell:       shellName,
+			CWD:         cwd,
+			VCSRoot:     vcsRoot,
+			Command:     command,
+			StderrTail:  tail,
+			ContextJSON: ctxJSON,
+			ExitCode:    exitCode,
+			DurationMS:  durationMS,
+			TS:          now,
+		})
+		cancel()
+		client.Close()
+		if sendErr == nil {
+			return nil
+		}
+	}
 
 	sessStore, err := session.Open(paths.SessionsDBPath())
 	if err != nil {
@@ -757,15 +803,15 @@ func runRecord(args []string) error {
 	}()
 
 	return sessStore.RecordShellEvent(session.ShellEvent{
-		TS:          time.Now(),
+		TS:          now,
 		Shell:       shellName,
 		CWD:         cwd,
 		VCSRoot:     vcsRoot,
 		Command:     command,
 		ExitCode:    exitCode,
 		DurationMS:  durationMS,
-		StderrTail:  truncateStderrTail(stderrTail, 4096),
-		ContextJSON: amb.JSON(),
+		StderrTail:  tail,
+		ContextJSON: ctxJSON,
 	})
 }
 
@@ -823,7 +869,7 @@ func stripFixLastFlag(args []string) []string {
 		switch arg {
 		case "--last", "-last", "--last=true", "-last=true", "--last=false", "-last=false":
 			continue
-		case "--base-url", "-base-url", "--api-key", "-api-key", "--model", "-model", "--config", "-config", "--buffer", "-buffer":
+		case "--base-url", "-base-url", "--api-key", "-api-key", "--model", "-model", "--config", "-config", "--buffer", "-buffer", "--target", "-target":
 			expectValue = true
 		}
 		out = append(out, arg)
@@ -845,6 +891,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		apiKey     string
 		model      string
 		configPath string
+		targetURI  string
 		buffer     string
 		yolo       bool
 		verbose    bool
@@ -858,6 +905,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	fs.StringVar(&apiKey, "api-key", "", "")
 	fs.StringVar(&model, "model", "", "")
 	fs.StringVar(&configPath, "config", "", "")
+	fs.StringVar(&targetURI, "target", "", "")
 	fs.StringVar(&buffer, "buffer", "", "")
 	fs.BoolVar(&yolo, "yolo", false, "")
 	fs.BoolVar(&verbose, "verbose", false, "")
@@ -929,6 +977,11 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	cwd, _ := os.Getwd()
 	vcsRoot := paths.VCSRoot(cwd)
 	userShell := detectShell()
+
+	activeTarget, err := target.ParseTarget(targetURI)
+	if err != nil {
+		return err
+	}
 
 	var histStore *history.Store
 	if cfg.Capabilities.HistorySearch() || cfg.Opening.ShouldSendLastCommand() {
@@ -1095,6 +1148,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		AmbientContext: amb.Format(),
 		Memory:         memPrompt,
 		CurrentBuffer:  buffer,
+		Target:         activeTarget.URI(),
 		Skills:         skillSummaries,
 		SkillsOverflow: skillOverflow,
 	}
@@ -1111,6 +1165,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 			WorkingDir:    cwd,
 			VCSRoot:       vcsRoot,
 			UserShell:     userShell,
+			Target:        activeTarget,
 			Execute:       execMode,
 			JSONOutput:    jsonOut,
 			Yolo:          cfg.Yolo,
@@ -1144,6 +1199,8 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	}
 
 	fsm := agent.NewFSM(cfg, permResolver, skillReg, cwd, vcsRoot, globalPerm, events, viewStart)
+	fsm.TargetURI = activeTarget.URI()
+	fsm.TargetEnv = activeTarget.Env()
 
 	checker := updater.NewChecker(paths.UpdateCheckFile())
 	cachedUpdate, needsRefresh := checker.CachedCheck(version)
@@ -1187,6 +1244,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		FileTracker:     tracker,
 		SnapshotStore:   snapshotStore,
 		UserShell:       userShell,
+		Target:          activeTarget,
 		ResolvedAuthor: func(ctx context.Context, modelName string) (config.ResolvedEndpoint, string, error) {
 			resolved := cfg.ResolveModel(modelName)
 			key, err := resolved.APIKey.Resolve(ctx)

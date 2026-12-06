@@ -22,6 +22,7 @@ import (
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/stretchr/testify/require"
 )
@@ -965,4 +966,81 @@ func TestHeadlessProposePlanReturnsSummary(t *testing.T) {
 	r.NoError(err)
 	r.Contains(res.Text, "Plan: Paintball prep")
 	r.Contains(res.Text, "ls -la")
+}
+
+func TestHeadlessRemoteTargetExecAndPermissions(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	permFile := filepath.Join(tmp, ".asksh", "permissions.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(permFile), 0o755))
+	r.NoError(os.WriteFile(permFile, []byte(`
+[permissions]
+allow = ["Read(/srv/app.conf)"]
+
+[targets.prod]
+deny = ["Read(/srv/app.conf)"]
+allow = ["Shell(uptime)"]
+`), 0o600))
+
+	perms, err := permissions.NewResolver(tmp, "")
+	r.NoError(err)
+
+	var seenTargetLine bool
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		for _, m := range body.Messages {
+			if m.Role == "system" && strings.Contains(m.Content, "Target: ssh://troy@greendale.edu?env=prod") {
+				seenTargetLine = true
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turn.Add(1) {
+		case 1:
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"/srv/app.conf\\\"}\"}},{\"index\":1,\"id\":\"c_sh\",\"type\":\"function\",\"function\":{\"name\":\"execute_shell_command\",\"arguments\":\"{\\\"command\\\":\\\"uptime\\\"}\"}}]}}]}\n\n")
+		default:
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Checked prod.\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_sug\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"uname -a\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var executedRemote []string
+	sshTarget := &target.SSHTarget{
+		User:    "troy",
+		Host:    "greendale.edu",
+		EnvName: "prod",
+		Runner: func(_ context.Context, bin string, args []string, _ string) (string, string, int, error) {
+			executedRemote = append(executedRemote, bin+" "+strings.Join(args, " "))
+			return "remote output ok\n", "", 0, nil
+		},
+	}
+
+	res, err := Run(context.Background(), Options{
+		Prompt:      "check prod uptime",
+		WorkingDir:  tmp,
+		Target:      sshTarget,
+		Execute:     true,
+		Permissions: perms,
+		Config: &config.Config{
+			BaseURL: srv.URL + "/v1",
+			APIKey:  config.SecretSource{Literal: "token"},
+			Model:   "gpt-4o-mini",
+		},
+		LLMClient: llm.NewClient(),
+	})
+	r.NoError(err)
+	r.True(seenTargetLine)
+	r.True(res.Executed)
+	r.Equal("remote output ok", res.Stdout)
+	r.Len(executedRemote, 2) // 1 execute_shell_command + 1 Execute suggested command (read_file was denied by [targets.prod])
+	r.Contains(executedRemote[0], "ssh -o BatchMode=yes troy@greendale.edu")
+	r.Contains(executedRemote[1], "uname -a")
 }

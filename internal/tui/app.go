@@ -20,8 +20,10 @@ import (
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/runbook"
+	"github.com/rselbach/asksh/internal/sandbox"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -56,6 +58,8 @@ type Deps struct {
 	FileTracker     *tools.FileReadTracker
 	SnapshotStore   *tools.SnapshotStore
 	UserShell       string
+	Target          target.Target
+	DryRunFn        func(ctx context.Context, command, workDir, userShell string) (sandbox.DryRunResult, error)
 	ResolvedAuthor  func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error)
 	UpdateNotice    *UpdateNotice
 	CheckUpdate     func(ctx context.Context) *UpdateNotice
@@ -109,6 +113,12 @@ type updateCheckMsg struct {
 	notice *UpdateNotice
 }
 
+type sandboxDryRunMsg struct {
+	command string
+	res     sandbox.DryRunResult
+	err     error
+}
+
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // Model is the Bubble Tea v2 model driving the inline TUI.
@@ -147,11 +157,31 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 	if deps.ModelOverridden {
 		fsm.ModelOverridden = true
 	}
+	if deps.Target != nil {
+		fsm.TargetURI = deps.Target.URI()
+		fsm.TargetEnv = deps.Target.Env()
+	} else if fsm.TargetURI != "" && fsm.TargetURI != string(target.KindLocal) {
+		if parsed, err := target.ParseTarget(fsm.TargetURI); err == nil {
+			deps.Target = parsed
+			fsm.TargetEnv = parsed.Env()
+		}
+	}
+	if deps.Target == nil {
+		deps.Target = &target.LocalTarget{
+			EnvName:   fsm.TargetEnv,
+			Tracker:   deps.FileTracker,
+			Snapshots: deps.SnapshotStore,
+		}
+	}
+	if fsm.TargetURI != "" && fsm.TargetURI != string(target.KindLocal) {
+		deps.SystemContext.Target = fsm.TargetURI
+	}
 
 	cmds := []slashCommand{
 		{name: "help", description: "Show commands and keybindings"},
 		{name: "new", description: "Archive the current session and start fresh"},
 		{name: "model", description: "Switch model profile or set model ID"},
+		{name: "target", description: "Show or switch execution target (local, ssh://, docker://, k8s://)"},
 		{name: "diff", description: "Show diffs for files modified in this session"},
 		{name: "undo", description: "Restore snapshotted file(s) from this session"},
 		{name: "fix", description: "Diagnose and fix the last failed shell command"},
@@ -224,6 +254,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.notice != nil {
 			m.updateNotice = msg.notice
 		}
+		return m, nil
+
+	case sandboxDryRunMsg:
+		m.appendOutOfBand(formatDryRunReport(msg.command, msg.res, msg.err))
 		return m, nil
 
 	case dangerTimeoutMsg:
@@ -434,6 +468,16 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.slashMatches = nil
 		cmds = append(cmds, m.applyEffects(m.fsm.SubmitPrompt(prompt))...)
 		return m, tea.Batch(cmds...)
+
+	case "s":
+		if m.ed.IsEmpty() && (m.fsm.State == agent.StateIdle || m.fsm.State == agent.StateConfirmDanger) {
+			if sc, ok := m.fsm.LatestSuggestedCommand(); ok && sc.IsDangerous() {
+				if m.fsm.State == agent.StateConfirmDanger {
+					m.fsm.State = agent.StateIdle
+				}
+				return m, m.runSandboxDryRunCmd(sc.Command)
+			}
+		}
 	}
 
 	if m.fsm.State == agent.StateConfirmDanger {
@@ -543,6 +587,24 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 		case agent.EffectSaveModel:
 			if m.deps.ConfigPath != "" {
 				_ = config.SaveModel(m.deps.ConfigPath, eff.Model)
+			}
+
+		case agent.EffectSetTarget:
+			tgt := eff.Target
+			if tgt == nil && eff.TargetURI != "" {
+				tgt, _ = target.ParseTarget(eff.TargetURI)
+			}
+			if lt, ok := tgt.(*target.LocalTarget); ok {
+				lt.Tracker = m.deps.FileTracker
+				lt.Snapshots = m.deps.SnapshotStore
+			}
+			if tgt != nil {
+				m.deps.Target = tgt
+			}
+			if eff.TargetURI != "" && eff.TargetURI != string(target.KindLocal) {
+				m.deps.SystemContext.Target = eff.TargetURI
+			} else {
+				m.deps.SystemContext.Target = ""
 			}
 
 		case agent.EffectSavePermission:
@@ -1096,13 +1158,21 @@ func (m *Model) executePlanStepCmd(stepIdx int, step plan.Step) tea.Cmd {
 
 	workDir := m.fsm.WorkingDir
 	userShell := m.deps.UserShell
+	tgt := m.deps.Target
 
-	return func() tea.Msg {
-		out := tools.ExecuteShellStreaming(ctx, tools.ShellCall{
-			Command: step.Command,
+	execCmd := func(command string) tools.Outcome {
+		if tgt != nil && !tgt.IsLocal() {
+			return tgt.Exec(ctx, tools.ShellCall{Command: command}, nil)
+		}
+		return tools.ExecuteShellStreaming(ctx, tools.ShellCall{
+			Command: command,
 			Dir:     workDir,
 			Shell:   userShell,
 		}, nil)
+	}
+
+	return func() tea.Msg {
+		out := execCmd(step.Command)
 		exitCode := 0
 		if out.ExitCode != nil {
 			exitCode = *out.ExitCode
@@ -1112,11 +1182,7 @@ func (m *Model) executePlanStepCmd(stepIdx int, step plan.Step) tea.Cmd {
 		output := out.Content
 
 		if exitCode == 0 && strings.TrimSpace(step.VerifyCommand) != "" {
-			vOut := tools.ExecuteShellStreaming(ctx, tools.ShellCall{
-				Command: step.VerifyCommand,
-				Dir:     workDir,
-				Shell:   userShell,
-			}, nil)
+			vOut := execCmd(step.VerifyCommand)
 			vCode := 0
 			if vOut.ExitCode != nil {
 				vCode = *vOut.ExitCode
@@ -1263,6 +1329,7 @@ func executeTUITool(
 	env := tools.ExecEnv{
 		WorkDir:   workDir,
 		UserShell: deps.UserShell,
+		Target:    deps.Target,
 		Tracker:   deps.FileTracker,
 		Snapshots: deps.SnapshotStore,
 		History:   deps.HistoryStore,
@@ -1314,6 +1381,23 @@ func (m *Model) checkUpdateCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return updateCheckMsg{notice: fn(ctx)}
+	}
+}
+
+func (m *Model) runSandboxDryRunCmd(command string) tea.Cmd {
+	workDir := m.fsm.WorkingDir
+	userShell := m.deps.UserShell
+	dryRunFn := m.deps.DryRunFn
+	if dryRunFn == nil {
+		dryRunFn = sandbox.RunDryRun
+	}
+	return func() tea.Msg {
+		res, err := dryRunFn(context.Background(), command, workDir, userShell)
+		return sandboxDryRunMsg{
+			command: command,
+			res:     res,
+			err:     err,
+		}
 	}
 }
 
@@ -1410,6 +1494,9 @@ func (m *Model) renderInputBox() string {
 	if m.fsm.ActiveModel != "" {
 		header += dimStyle.Render(" (" + m.fsm.ActiveModel + ")")
 	}
+	if m.fsm.TargetURI != "" && m.fsm.TargetURI != string(target.KindLocal) {
+		header += dimStyle.Render(" [" + m.fsm.TargetURI + "]")
+	}
 	footer := dimStyle.Render("  " + m.footerText())
 
 	out := header + "\n" + box + "\n" + footer
@@ -1430,13 +1517,16 @@ func (m *Model) renderInputBox() string {
 func (m *Model) footerText() string {
 	switch m.fsm.State {
 	case agent.StateConfirmDanger:
-		return "[Enter] Confirm dangerous command  [Esc] Cancel"
+		return "[Enter] Confirm dangerous command  [s] Dry-run  [Esc] Cancel"
 	case agent.StateStreaming, agent.StateRunningTools:
 		return "[Esc] Cancel"
 	case agent.StateError:
 		return "[Enter]/[r] Retry  [Esc] Exit"
 	default:
-		if _, ok := m.fsm.LatestSuggestedCommand(); ok && m.ed.IsEmpty() {
+		if sc, ok := m.fsm.LatestSuggestedCommand(); ok && m.ed.IsEmpty() {
+			if sc.IsDangerous() {
+				return "[Enter] Execute suggested command  [Tab] Insert command  [s] Dry-run"
+			}
 			return "[Enter] Execute suggested command  [Tab] Insert command"
 		}
 		return "[Enter] Send  [Shift+Enter] New line  [Esc] Exit"

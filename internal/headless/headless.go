@@ -16,6 +16,7 @@ import (
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -32,6 +33,7 @@ type Options struct {
 	WorkingDir      string
 	VCSRoot         string
 	UserShell       string
+	Target          target.Target
 	Execute         bool
 	JSONOutput      bool
 	Yolo            bool
@@ -81,7 +83,17 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		tracker = tools.NewFileReadTracker()
 	}
 
+	tgt := opts.Target
+	if tgt == nil {
+		tgt = &target.LocalTarget{
+			Tracker:   tracker,
+			Snapshots: opts.SnapshotStore,
+		}
+	}
+
 	fsm := agent.NewFSM(cfg, opts.Permissions, opts.Skills, opts.WorkingDir, opts.VCSRoot, "", nil, 0)
+	fsm.TargetURI = tgt.URI()
+	fsm.TargetEnv = tgt.Env()
 	if opts.ToolRegistry != nil {
 		fsm.Tools = opts.ToolRegistry
 	}
@@ -95,6 +107,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		cfg:     cfg,
 		fsm:     fsm,
 		tracker: tracker,
+		target:  tgt,
 	}
 
 	if err := r.drive(ctx, prompt); err != nil {
@@ -127,10 +140,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return res, fmt.Errorf("refusing to execute high-danger command %q without yolo", sc.Command)
 	}
 
-	outcome := tools.ExecuteShellStreaming(ctx, tools.ShellCall{
+	execDir := opts.WorkingDir
+	execShell := opts.UserShell
+	if !r.target.IsLocal() {
+		execDir = ""
+		execShell = ""
+	}
+	outcome := r.target.Exec(ctx, tools.ShellCall{
 		Command: sc.Command,
-		Dir:     opts.WorkingDir,
-		Shell:   opts.UserShell,
+		Dir:     execDir,
+		Shell:   execShell,
 	}, nil)
 	if outcome.ExitCode == nil && outcome.IsError {
 		return res, errors.New(outcome.Content)
@@ -176,6 +195,7 @@ type runner struct {
 	cfg       *config.Config
 	fsm       *agent.FSM
 	tracker   *tools.FileReadTracker
+	target    target.Target
 	toolCalls int
 	turns     int
 }
@@ -257,6 +277,12 @@ func (r *runner) handleEffect(ctx context.Context, eff agent.Effect) ([]agent.Ef
 		return nil, false, nil
 
 	case agent.EffectSaveModel:
+		return nil, false, nil
+
+	case agent.EffectSetTarget:
+		if eff.Target != nil {
+			r.target = eff.Target
+		}
 		return nil, false, nil
 
 	case agent.EffectSavePermission:
@@ -350,6 +376,11 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 	}
 
 	sysCtx := r.opts.SystemContext
+	if r.fsm.TargetURI != "" && r.fsm.TargetURI != string(target.KindLocal) {
+		sysCtx.Target = r.fsm.TargetURI
+	} else {
+		sysCtx.Target = ""
+	}
 	if len(sysCtx.Skills) == 0 && r.opts.Skills != nil {
 		sysCtx.Skills, sysCtx.SkillsOverflow = r.opts.Skills.ModelSummaries(skills.DefaultBudgetChars)
 	}
@@ -436,6 +467,7 @@ func (r *runner) executeTool(ctx context.Context, tc agent.PendingToolCall) tool
 	env := tools.ExecEnv{
 		WorkDir:   r.opts.WorkingDir,
 		UserShell: r.opts.UserShell,
+		Target:    r.target,
 		Tracker:   r.tracker,
 		Snapshots: r.opts.SnapshotStore,
 		History:   r.opts.HistoryStore,

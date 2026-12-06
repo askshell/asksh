@@ -20,8 +20,10 @@ import (
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/sandbox"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/stretchr/testify/require"
 )
@@ -607,4 +609,104 @@ func TestE2ESlashFix(t *testing.T) {
 	sc, ok := mFix.fsm.LatestSuggestedCommand()
 	r.True(ok)
 	r.Equal("go test ./...", sc.Command)
+}
+
+func TestE2ESandboxDryRunShortcut(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	r.NoError(os.WriteFile(filepath.Join(tmp, "study.txt"), []byte("Troy Barnes\n"), 0o600))
+
+	fsm := agent.NewFSM(&config.Config{Model: "sonnet"}, nil, nil, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{
+		UserShell: "sh",
+		DryRunFn: func(ctx context.Context, command, workDir, userShell string) (sandbox.DryRunResult, error) {
+			return sandbox.RunDryRunWithOptions(ctx, command, sandbox.Options{
+				WorkingDir:   workDir,
+				UserShell:    userShell,
+				DisableOSBox: true,
+			})
+		},
+	})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Suggest a dangerous command that mutates study.txt and prints output.
+	m.fsm.SubmitPrompt("wipe study notes")
+	m.fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_danger",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name:      "suggest_command",
+			Arguments: `{"command":"echo 'pop pop' > study.txt && echo 'simulated stdout' && echo 'simulated stderr' >&2","danger":"high","danger_notes":"overwrites study.txt","confidence":"high"}`,
+		},
+	}})
+	m.fsm.OnStreamDone()
+	r.Equal(agent.StateIdle, m.fsm.State)
+	r.Contains(m.View().Content, "[s] Dry-run")
+
+	// Pressing 's' runs dry-run asynchronously and keeps original file untouched.
+	_, cmd := m.Update(keyRune('s'))
+	r.NotNil(cmd)
+	msg := cmd()
+	m.Update(msg)
+
+	orig, err := os.ReadFile(filepath.Join(tmp, "study.txt"))
+	r.NoError(err)
+	r.Equal("Troy Barnes\n", string(orig))
+
+	view := m.View().Content
+	r.Contains(view, "Dry-run")
+	r.Contains(view, "tempdir")
+	r.Contains(view, "exit 0")
+	r.Contains(view, "study.txt")
+	r.Contains(view, "simulated stdout")
+	r.Contains(view, "simulated stderr")
+
+	// Also verify [s] works from StateConfirmDanger.
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(agent.StateConfirmDanger, m.fsm.State)
+	r.Contains(m.View().Content, "[s] Dry-run")
+	_, confirmCmd := m.Update(keyRune('s'))
+	r.NotNil(confirmCmd)
+	r.Equal(agent.StateIdle, m.fsm.State)
+	m.Update(confirmCmd())
+}
+
+func TestE2ESlashTargetAndProdPermissions(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	permFile := filepath.Join(tmp, ".asksh", "permissions.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(permFile), 0o755))
+	r.NoError(os.WriteFile(permFile, []byte(`
+[permissions]
+allow = ["Shell(ls *)"]
+
+[targets.prod]
+ask = ["Shell(ls *)"]
+`), 0o600))
+
+	perms, err := permissions.NewResolver(tmp, "")
+	r.NoError(err)
+
+	fsm := agent.NewFSM(&config.Config{Model: "sonnet"}, perms, nil, tmp, "", "", nil, 0)
+	m := NewModel(fsm, Deps{})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	r.Equal(target.KindLocal, m.deps.Target.Kind())
+
+	m.ed.SetValue("/target ssh://troy@greendale.edu?env=prod")
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(agent.StateIdle, m.fsm.State)
+	r.Equal(target.KindSSH, m.deps.Target.Kind())
+	r.Equal("prod", m.deps.Target.Env())
+	r.Equal("ssh://troy@greendale.edu?env=prod", m.deps.SystemContext.Target)
+	r.Contains(m.View().Content, "[ssh://troy@greendale.edu?env=prod]")
+
+	// Under prod, ls * now prompts for permission instead of auto-allowing.
+	m.fsm.SubmitPrompt("list prod")
+	m.fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:       "call_ls",
+		Type:     "function",
+		Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"ls -la"}`},
+	}})
+	m.fsm.OnStreamDone()
+	r.Equal(agent.StateAwaitingPermission, m.fsm.State)
 }

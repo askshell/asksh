@@ -16,10 +16,21 @@ import (
 	"github.com/rselbach/asksh/internal/skills"
 )
 
+// Target abstracts local and remote command/file execution without introducing a package cycle.
+type Target interface {
+	URI() string
+	Env() string
+	IsLocal() bool
+	Exec(ctx context.Context, call ShellCall, onPreview func([]string)) Outcome
+	ReadFile(ctx context.Context, path string, offset, limit int) Outcome
+	WriteFile(ctx context.Context, path, content string, overwrite bool) Outcome
+}
+
 // ExecEnv provides runtime dependencies for executing registered tools.
 type ExecEnv struct {
 	WorkDir   string
 	UserShell string
+	Target    Target
 	Tracker   *FileReadTracker
 	Snapshots *SnapshotStore
 	History   *history.Store
@@ -227,7 +238,7 @@ func (t readFileTool) Permission(argsJSON, workDir string) (permissions.Request,
 		fmt.Sprintf("read %s", args.FilePath)
 }
 
-func (t readFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) Outcome {
+func (t readFileTool) Execute(ctx context.Context, argsJSON string, env ExecEnv) Outcome {
 	var args struct {
 		FilePath string `json:"file_path"`
 		Offset   int    `json:"offset"`
@@ -238,6 +249,9 @@ func (t readFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) O
 	}
 	if args.Limit == 0 {
 		args.Limit = defaultFileReadLines
+	}
+	if env.Target != nil && !env.Target.IsLocal() {
+		return env.Target.ReadFile(ctx, strings.TrimSpace(args.FilePath), args.Offset, args.Limit)
 	}
 	return ReadFile(resolvePathInDir(args.FilePath, env.WorkDir), args.Offset, args.Limit, env.Tracker)
 }
@@ -261,7 +275,7 @@ func (t editFileTool) Permission(argsJSON, workDir string) (permissions.Request,
 	return writeToolPermission("edit", args.FilePath, workDir)
 }
 
-func (t editFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) Outcome {
+func (t editFileTool) Execute(ctx context.Context, argsJSON string, env ExecEnv) Outcome {
 	var args struct {
 		FilePath   string `json:"file_path"`
 		OldString  string `json:"old_string"`
@@ -270,6 +284,9 @@ func (t editFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) O
 	}
 	if err := decodeArgs(argsJSON, &args); err != nil {
 		return Outcome{Content: fmt.Sprintf("Invalid arguments: %v", err), IsError: true}
+	}
+	if env.Target != nil && !env.Target.IsLocal() {
+		return editFileOnTarget(ctx, env.Target, strings.TrimSpace(args.FilePath), args.OldString, args.NewString, args.ReplaceAll)
 	}
 	return EditFile(
 		resolvePathInDir(args.FilePath, env.WorkDir),
@@ -300,7 +317,7 @@ func (t writeFileTool) Permission(argsJSON, workDir string) (permissions.Request
 	return writeToolPermission("write to", args.FilePath, workDir)
 }
 
-func (t writeFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) Outcome {
+func (t writeFileTool) Execute(ctx context.Context, argsJSON string, env ExecEnv) Outcome {
 	var args struct {
 		FilePath  string `json:"file_path"`
 		Content   string `json:"content"`
@@ -309,6 +326,9 @@ func (t writeFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) 
 	if err := decodeArgs(argsJSON, &args); err != nil {
 		return Outcome{Content: fmt.Sprintf("Invalid arguments: %v", err), IsError: true}
 	}
+	if env.Target != nil && !env.Target.IsLocal() {
+		return env.Target.WriteFile(ctx, strings.TrimSpace(args.FilePath), args.Content, args.Overwrite)
+	}
 	return WriteFile(
 		resolvePathInDir(args.FilePath, env.WorkDir),
 		args.Content,
@@ -316,6 +336,103 @@ func (t writeFileTool) Execute(_ context.Context, argsJSON string, env ExecEnv) 
 		env.Tracker,
 		env.Snapshots,
 	)
+}
+
+func editFileOnTarget(ctx context.Context, tgt Target, filePath, oldString, newString string, replaceAll bool) Outcome {
+	if filePath == "" {
+		return Outcome{Content: "Error: invalid file path", IsError: true}
+	}
+	if oldString == "" {
+		return Outcome{
+			Content: "old_string must not be empty. To create a new file, use write_file instead.",
+			IsError: true,
+		}
+	}
+
+	const maxPages = 20
+	var lines []string
+	for page := range maxPages {
+		offset := page * maxFileReadLines
+		out := tgt.ReadFile(ctx, filePath, offset, maxFileReadLines)
+		if out.IsError {
+			return out
+		}
+		if strings.HasPrefix(out.Content, "Directory contents:\n") {
+			return Outcome{Content: fmt.Sprintf("Error: path is a directory, not a file: %s", filePath), IsError: true}
+		}
+		if out.Content == "" {
+			break
+		}
+		chunkLines := strings.Split(out.Content, "\n")
+		for _, line := range chunkLines {
+			if idx := strings.IndexByte(line, '\t'); idx > 0 && isLineNumPrefix(line[:idx]) {
+				lines = append(lines, line[idx+1:])
+			} else {
+				lines = append(lines, line)
+			}
+		}
+		if len(chunkLines) < maxFileReadLines {
+			break
+		}
+	}
+
+	content := ""
+	if len(lines) > 0 {
+		content = strings.Join(lines, "\n") + "\n"
+	}
+
+	count := strings.Count(content, oldString)
+	if count == 0 {
+		return Outcome{
+			Content: fmt.Sprintf("old_string not found in %s. Make sure it matches exactly, including whitespace.", filePath),
+			IsError: true,
+		}
+	}
+	if count > 1 && !replaceAll {
+		return Outcome{
+			Content: fmt.Sprintf(
+				"Found %d matches of old_string in %s, but replace_all is false. Provide more context or set replace_all to true.",
+				count,
+				filePath,
+			),
+			IsError: true,
+		}
+	}
+
+	var updated string
+	if replaceAll {
+		updated = strings.ReplaceAll(content, oldString, newString)
+	} else {
+		updated = strings.Replace(content, oldString, newString, 1)
+	}
+
+	writeOut := tgt.WriteFile(ctx, filePath, updated, true)
+	if writeOut.IsError {
+		return writeOut
+	}
+
+	preview := buildEditPreview(content, updated)
+	noun := "occurrences"
+	if count == 1 {
+		noun = "occurrence"
+	}
+	return Outcome{
+		Content:     fmt.Sprintf("Edited %s: replaced %d %s of old_string with new_string.", filePath, count, noun),
+		EditPreview: preview,
+	}
+}
+
+func isLineNumPrefix(s string) bool {
+	trimmed := strings.TrimLeft(s, " ")
+	if trimmed == "" {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func writeToolPermission(verb, filePath, workDir string) (permissions.Request, permissions.Rule, string) {
@@ -422,6 +539,14 @@ func (t executeShellTool) Execute(ctx context.Context, argsJSON string, env Exec
 	}
 	if args.Timeout == 0 {
 		args.Timeout = defaultShellTimeoutSecs
+	}
+	if env.Target != nil && !env.Target.IsLocal() {
+		return env.Target.Exec(ctx, ShellCall{
+			Command:     args.Command,
+			Dir:         strings.TrimSpace(args.Dir),
+			Shell:       strings.TrimSpace(args.Shell),
+			TimeoutSecs: args.Timeout,
+		}, env.OnPreview)
 	}
 	return ExecuteShellStreaming(ctx, ShellCall{
 		Command:     args.Command,

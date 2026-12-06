@@ -11,6 +11,7 @@ import (
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/target"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -88,6 +89,7 @@ const (
 	EffectRemember
 	EffectCost
 	EffectExecutePlanStep
+	EffectSetTarget
 )
 
 // Effect is a data-only side-effect command returned by FSM transitions for the driver to execute.
@@ -102,6 +104,8 @@ type Effect struct {
 	ExitAction  ExitAction
 	ExitCmd     string
 	TargetPath  string
+	TargetURI   string
+	Target      target.Target
 	SessionID   string
 	Format      string
 	Args        string
@@ -125,6 +129,8 @@ type FSM struct {
 	InFlight        map[string]bool
 	ActivePlan      *plan.Plan
 	PlanCursor      int
+	TargetURI       string
+	TargetEnv       string
 
 	// Dependencies injected for pure decision checks (read-only during Handle).
 	Config             *config.Config
@@ -168,6 +174,7 @@ func NewFSM(
 		Events:             events,
 		ViewStart:          viewStart,
 		ActiveModel:        activeModel,
+		TargetURI:          "local",
 		InFlight:           make(map[string]bool),
 		Config:             cfg,
 		Permissions:        perms,
@@ -180,6 +187,14 @@ func NewFSM(
 		ProjectPermPath:    projectPermPath,
 		GlobalPermPath:     globalPermPath,
 	}
+}
+
+// ActiveTargetURI returns the active target URI, defaulting to "local".
+func (f *FSM) ActiveTargetURI() string {
+	if f == nil || strings.TrimSpace(f.TargetURI) == "" {
+		return string(target.KindLocal)
+	}
+	return f.TargetURI
 }
 
 // ToolRegistry returns the FSM's tool registry, defaulting to a new default registry if nil.
@@ -292,10 +307,12 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 			"- `/save-runbook <name>` — save session commands as a reusable runbook",
 			"- `/remember <key>=<value>` — save a procedural memory entry",
 			"- `/cost` — show token usage and estimated cost",
+			"- `/target [uri]` — show or switch execution target (local, ssh://, docker://, k8s://)",
 			"",
 			"**Keybindings**",
 			"- `Enter` — send prompt, or run suggested command when input is empty",
 			"- `Tab` — insert suggested command onto your shell prompt (or accept slash completion)",
+			"- `s` — run a dangerous suggested command in an ephemeral dry-run sandbox (when input is empty)",
 			"- `Shift+Enter` / `Ctrl+J` — insert a newline",
 			"- `Esc` — cancel streaming/confirmation or exit",
 		}, "\n")
@@ -420,6 +437,9 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		f.State = StateIdle
 		return []Effect{{Kind: EffectCost}}
 
+	case "target":
+		return f.handleTargetCommand(args)
+
 	default:
 		if f.Skills != nil {
 			if skill, ok := f.Skills.Get(cmd); ok {
@@ -433,6 +453,51 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		f.State = StateIdle
 		return nil
 	}
+}
+
+func (f *FSM) handleTargetCommand(args string) []Effect {
+	raw := strings.TrimSpace(args)
+	if raw == "" {
+		msg := fmt.Sprintf("Active target: `%s`.", f.ActiveTargetURI())
+		if f.TargetEnv != "" {
+			msg = fmt.Sprintf("Active target: `%s` (env: `%s`).", f.ActiveTargetURI(), f.TargetEnv)
+		}
+		f.Events = append(f.Events, ConversationEvent{
+			Kind:    EventOutOfBand,
+			Content: msg,
+		})
+		f.State = StateIdle
+		return nil
+	}
+
+	tgt, err := target.ParseTarget(raw)
+	if err != nil {
+		f.Events = append(f.Events, ConversationEvent{
+			Kind:    EventOutOfBand,
+			Content: fmt.Sprintf("Invalid target %q: %v", raw, err),
+		})
+		f.State = StateIdle
+		return nil
+	}
+
+	f.TargetURI = tgt.URI()
+	f.TargetEnv = tgt.Env()
+	f.SessionFileAllowed = make(map[string]bool)
+	f.State = StateIdle
+
+	msg := fmt.Sprintf("Switched target to `%s`.", f.TargetURI)
+	if f.TargetEnv != "" {
+		msg = fmt.Sprintf("Switched target to `%s` (env: `%s`).", f.TargetURI, f.TargetEnv)
+	}
+	f.Events = append(f.Events, ConversationEvent{
+		Kind:    EventOutOfBand,
+		Content: msg,
+	})
+	return []Effect{{
+		Kind:      EffectSetTarget,
+		TargetURI: f.TargetURI,
+		Target:    tgt,
+	}}
 }
 
 func (f *FSM) invokeSkill(skill skills.Skill, args string) []Effect {
@@ -1004,7 +1069,11 @@ func (f *FSM) checkPermission(tc PendingToolCall) permissions.Decision {
 		}
 		return permissions.Ask
 	}
-	return f.Permissions.Check(tc.PermReq)
+	req := tc.PermReq
+	if req.TargetEnv == "" {
+		req.TargetEnv = f.TargetEnv
+	}
+	return f.Permissions.Check(req)
 }
 
 func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
@@ -1015,10 +1084,12 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			ID:       tc.ID,
 			Name:     tc.Function.Name,
 			ArgsJSON: tc.Function.Arguments,
+			PermReq:  permissions.Request{TargetEnv: f.TargetEnv},
 			Rule:     permissions.Rule{Tool: tc.Function.Name},
 			Summary:  tc.Function.Name,
 		}
 	}
+	req.TargetEnv = f.TargetEnv
 	if req.Kind == permissions.ToolLoadSkill && f.Skills != nil {
 		var args struct {
 			Name string `json:"name"`

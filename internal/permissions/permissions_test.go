@@ -260,3 +260,92 @@ deny = ["MCP(greendale/drop_table)"]`,
 		})
 	}
 }
+
+func TestTargetEnvPermissionOverrides(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	parent := filepath.Join(tmp, "greendale")
+	child := filepath.Join(parent, "studyroom")
+	r.NoError(os.MkdirAll(filepath.Join(parent, ".asksh"), 0o755))
+	r.NoError(os.MkdirAll(filepath.Join(child, ".asksh"), 0o755))
+
+	parentFile := filepath.Join(parent, ".asksh", "permissions.toml")
+	r.NoError(os.WriteFile(parentFile, []byte(`
+[permissions]
+allow = ["Shell(docker ps)", "Shell(kubectl get *)", "Read(README.md)"]
+deny = ["Shell(rm)"]
+
+[targets.prod]
+ask = ["Shell(kubectl get *)"]
+deny = ["Shell(docker *)"]
+allow = ["Read(status.txt)"]
+
+[targets.staging]
+allow = ["Shell(docker *)"]
+`), 0o600))
+
+	// Child overrides prod allow for kubectl get pods, while still inheriting other rules.
+	childFile := filepath.Join(child, ".asksh", "permissions.toml")
+	r.NoError(os.WriteFile(childFile, []byte(`
+[targets.prod]
+allow = ["Shell(kubectl get pods)"]
+`), 0o600))
+
+	res, err := NewResolver(child, "")
+	r.NoError(err)
+
+	tests := map[string]struct {
+		req  Request
+		want Decision
+	}{
+		"local allows docker ps": {
+			req:  Request{Kind: ToolShell, Command: "docker ps"},
+			want: Allow,
+		},
+		"prod denies docker ps": {
+			req:  Request{Kind: ToolShell, Command: "docker ps", TargetEnv: "prod"},
+			want: Deny,
+		},
+		"staging allows docker logs": {
+			req:  Request{Kind: ToolShell, Command: "docker logs app", TargetEnv: "staging"},
+			want: Allow,
+		},
+		"child prod allows kubectl get pods": {
+			req:  Request{Kind: ToolShell, Command: "kubectl get pods", TargetEnv: "prod"},
+			want: Allow,
+		},
+		"parent prod asks for kubectl get nodes": {
+			req:  Request{Kind: ToolShell, Command: "kubectl get nodes", TargetEnv: "prod"},
+			want: Ask,
+		},
+		"prod falls through to base permissions for README": {
+			req:  Request{Kind: ToolRead, FilePath: filepath.Join(child, "README.md"), TargetEnv: "prod"},
+			want: Allow,
+		},
+		"prod allows status.txt": {
+			req:  Request{Kind: ToolRead, FilePath: filepath.Join(child, "status.txt"), TargetEnv: "prod"},
+			want: Allow,
+		},
+		"local asks for status.txt when only allowed in prod": {
+			req:  Request{Kind: ToolRead, FilePath: filepath.Join(child, "status.txt")},
+			want: Ask,
+		},
+		"unknown env falls through to base permissions": {
+			req:  Request{Kind: ToolShell, Command: "docker ps", TargetEnv: "dev"},
+			want: Allow,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.New(t).Equal(tc.want, res.Check(tc.req))
+		})
+	}
+
+	// WriteRule preserves existing [targets.<env>] tables.
+	r.NoError(WriteRule(parentFile, Rule{Tool: "Shell", Scope: "git status", HasScope: true}, "allow"))
+	resAfterWrite, err := NewResolver(parent, "")
+	r.NoError(err)
+	r.Equal(Deny, resAfterWrite.Check(Request{Kind: ToolShell, Command: "docker ps", TargetEnv: "prod"}))
+	r.Equal(Allow, resAfterWrite.Check(Request{Kind: ToolShell, Command: "git status", TargetEnv: "prod"}))
+}

@@ -1,7 +1,6 @@
 # asksh
 
-A small shell command assistant. Created to be bound to a key (e.g. `?`) to help
-you quickly ask an agent for help.
+A standalone shell command assistant and control plane. Bind it to `?` / `Alt+?` in your shell, run it non-interactively in pipes, execute runbooks, target remote hosts or containers, dry-run risky commands in a sandbox, and run background/watch jobs via `askshd`.
 
 ## Install
 
@@ -9,13 +8,7 @@ you quickly ask an agent for help.
 curl -fsSL https://setup.asksh.ai | sh
 ```
 
-Or install from source:
-
-```sh
-go install ./cmd/asksh
-```
-
-Or build a static binary directly:
+Or build from source:
 
 ```sh
 CGO_ENABLED=0 go build -o asksh ./cmd/asksh
@@ -23,23 +16,15 @@ CGO_ENABLED=0 go build -o asksh ./cmd/asksh
 
 ## Quick Start
 
-1. Run the interactive setup wizard:
+1. Run the setup wizard or copy [`config.example.toml`](config.example.toml) to `~/.config/asksh/config.toml`:
 
    ```sh
    asksh setup
    ```
 
-   Or copy [`config.example.toml`](config.example.toml) to `~/.config/asksh/config.toml` and set your endpoint, key, and model manually:
+   Supports OpenAI-compatible endpoints, native Anthropic (`provider = "anthropic"`), and native Gemini (`provider = "gemini"`), plus opt-in `[routing]` between `fast_model` and `strong_model`. API keys accept a literal string, `{ env = "VAR" }`, or `{ cmd = { run = "op", args = ["read", "..."] } }`.
 
-   ```toml
-   base_url = "https://openrouter.ai/api/v1"
-   api_key = { env = "OPENROUTER_API_KEY" }
-   model = "anthropic/claude-sonnet-4"
-   ```
-
-   API keys can be a literal string, `{ env = "VAR" }`, or `{ cmd = { run = "op", args = ["read", "..."] } }`. You can also override settings via `ASKSH_BASE_URL`, `ASKSH_API_KEY`, `ASKSH_MODEL`, or CLI flags (`--base-url`, `--api-key`, `--model`).
-
-2. Add the shell hook to your rc file:
+2. Add the shell integration to your rc file:
 
    ```sh
    # ~/.zshrc
@@ -52,45 +37,69 @@ CGO_ENABLED=0 go build -o asksh ./cmd/asksh
    asksh init fish | source
    ```
 
-3. Press `?` at an empty prompt (or run `asksh "find files over 50MB modified this week"` directly).
+3. Press `?` at an empty prompt or `Alt+?` mid-buffer to refine an in-progress command, or run `asksh "find files over 50MB modified this week"`.
+
+## CLI Commands & Flags
+
+- `asksh [flags] [prompt...]` / `asksh inline [flags] [prompt...]` — launch the inline TUI or non-interactive pipe mode (`-p`/`--pipe`, `-x`/`--exec`, `--json`, `--yolo`, `--target <uri>`, `--buffer <cmd>`, `--base-url`, `--api-key`, `--model`, `--config`, `-v`/`--verbose`)
+- `asksh fix [--last] [flags...]` — diagnose and fix the most recent failed shell command
+- `asksh dry-run [--dir path] [--json] <command...>` — run a command in an ephemeral copy-on-temp sandbox (`sandbox-exec` on macOS, `bwrap` on Linux, or isolated `tempdir` fallback) and report exit code, modified files, and output
+- `asksh daemon <start|stop|status|serve>` — manage the `askshd` Unix-socket daemon (`~/.local/share/asksh/askshd.sock`)
+- `asksh bg [--target uri] <prompt...>` — queue a background task on `askshd`
+- `asksh watch --cmd <cmd> [--interval 5s] [--on-fail <prompt>] [--target uri]` — poll a command periodically and diagnose failures automatically
+- `asksh jobs [list|logs <id>|cancel <id>]` — inspect or cancel daemon jobs
+- `asksh prompt` — fast (`<=50ms`) status badge (`[asksh: 1 bg, 1 watch, 1 alert]`) for shell prompts
+- `asksh record` — record command telemetry (routes through `askshd` when running, falls back to SQLite)
+- `asksh undo [--session id] [--file path]` / `asksh diff [--session id]` — inspect or restore pre-edit file snapshots
+- `asksh sessions [--all]`, `asksh search <query>`, `asksh export <id> [--format md|sh]` — browse, full-text search, and export session history
+- `asksh run <name> [key=val...] [--yolo]` / `asksh runbooks` — list and deterministically execute parameterized `RUNBOOK.md` workflows (`.asksh/runbooks/` or `~/.config/asksh/runbooks/`)
+- `asksh memory [list|set <k> <v>|rm <k>] [--global]` — manage project (`.asksh/memory.toml`) and global (`~/.config/asksh/memory.toml`) procedural memory
+- `asksh stats [--session id]` — view token usage and estimated cost
+- `asksh setup`, `asksh init <zsh|bash|fish>`, `asksh update`, `asksh version`
 
 ## Keybindings
 
-- `Enter` — send your prompt, or run the suggested command when input is empty (medium/high danger commands require a second `Enter` within 5 seconds)
-- `Tab` — insert the suggested command onto your shell prompt without running it, or accept the top `/command` autocomplete
+- `?` (empty shell prompt) / `Alt+?` (mid-buffer) — invoke inline or mid-buffer assist from your shell
+- `Enter` — send prompt, execute suggested command when input is empty (medium/high danger requires a second `Enter` within 5s), or execute selected step in plan review
+- `Tab` — insert suggested command onto your shell prompt without running it, or accept top `/command` autocomplete
+- `s` — dry-run a dangerous suggested command in the ephemeral sandbox (when input is empty)
+- `Space` — toggle skip on the selected step during plan review
 - `Shift+Enter` / `Ctrl+J` — insert a newline
-- `↑` / `↓` — recall prior prompts in the session (or navigate permission/model pickers)
-- `Esc` — cancel streaming, confirmation, or exit
+- `↑` / `↓` — recall prior prompts or navigate permission, model, and plan pickers
+- `Esc` / `Ctrl+C` — interrupt running tools/streams, cancel confirmation, or exit
 
 ## Slash Commands
 
-- `/help` — show commands and keybindings
-- `/new` — archive the current session and start fresh
-- `/model [name]` — switch between `[[models]]` profiles or set a model ID
-- `/<skill> [args]` — invoke a skill from `.asksh/skills/<name>/SKILL.md` or `~/.config/asksh/skills/<name>/SKILL.md`
+- `/help`, `/new`, `/model [name]`
+- `/target [uri]` — show or switch execution target (`local`, `local?env=prod`, `ssh://[user@]host[:port][?env=prod]`, `docker://<container>[?env=staging]`, `k8s://<ns>/<pod>[/<container>][?env=prod]`)
+- `/diff [path]`, `/undo [path]`, `/fix`
+- `/sessions`, `/resume [id]`, `/fork`, `/export [md|sh]`
+- `/save-runbook <name>`, `/remember <key>=<value>`, `/cost`
+- `/<skill> [args]` — invoke skills from `.asksh/skills/<name>/SKILL.md` or `~/.config/asksh/skills/<name>/SKILL.md`
 
-## Tools & Permissions
+## Tools, MCP & Permissions
 
-When enabled under `[capabilities]`, the model can call:
+Built-in tools include `shell_history`, `read_file`, `edit_file`, `write_file`, `grep_files`, `glob_files`, `command_help` (`--help`/`man`), `execute_shell_command`, `load_skill`, `propose_plan`, and `suggest_command`. External servers configured under `[[mcp_servers]]` (`stdio` or `http`) register as `mcp__<server>__<tool>`.
 
-- `shell_history` (`ShellHistory`) — searches your native zsh, bash, or fish history file
-- `read_file` (`Read(<glob>)`) — reads line-numbered slices or lists directories
-- `edit_file` / `write_file` (`Write(<glob>)`) — modifies or creates files (requires prior read, saves pre-edit backups to `~/.local/share/asksh/snapshots/`)
-- `execute_shell_command` (`Shell(<pattern>)`) — runs commands with streaming preview and `Ctrl+C` interrupt
-- `load_skill` (`LoadSkill`) — loads project or global `SKILL.md` instructions
-
-By default, every tool call asks for permission. Rules live in `.asksh/permissions.toml` (walked upward to `/`) and `~/.config/asksh/permissions.toml`:
+Rules in `.asksh/permissions.toml` (walked upward to `/`) and `~/.config/asksh/permissions.toml` use `ask > deny > allow` precedence. Environment-specific overrides under `[targets.<env>]` are evaluated before base `[permissions]` when `--target ...?env=<env>` or `/target ...?env=<env>` is active:
 
 ```toml
 [permissions]
 allow = [
   "ShellHistory",
+  "CommandHelp(git*)",
   "Read(**/*.md)",
   "Shell(git status)",
   "Shell(git diff *)",
+  "MCP(greendale/*)",
 ]
 deny = [
   "Read(.env)",
   "Shell(rm)",
+  "MCP(greendale/drop_table)",
 ]
+
+[targets.prod]
+ask = ["Shell(*)"]
+deny = ["Write(*)"]
 ```
