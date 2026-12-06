@@ -38,6 +38,7 @@ func TestDefaultRegistryDefinitionsAndCapabilities(t *testing.T) {
 			hasSkills:  true,
 			wantNames: []string{
 				"suggest_command",
+				"propose_plan",
 				"read_file",
 				"edit_file",
 				"write_file",
@@ -57,6 +58,7 @@ func TestDefaultRegistryDefinitionsAndCapabilities(t *testing.T) {
 			hasSkills:  true,
 			wantNames: []string{
 				"suggest_command",
+				"propose_plan",
 				"shell_history",
 				"execute_shell_command",
 				"load_skill",
@@ -71,6 +73,7 @@ func TestDefaultRegistryDefinitionsAndCapabilities(t *testing.T) {
 			hasSkills:  false,
 			wantNames: []string{
 				"suggest_command",
+				"propose_plan",
 				"read_file",
 				"edit_file",
 				"write_file",
@@ -132,10 +135,11 @@ func TestRegistryRegisterUnregisterAndConcurrency(t *testing.T) {
 	r.False(reg.IsReadOnly("missing_tool"))
 
 	defs := reg.Definitions(config.Capabilities{}, false, false)
-	r.Len(defs, 3)
+	r.Len(defs, 4)
 	r.Equal("suggest_command", defs[0].Function.Name)
-	r.Equal("blanket_fort", defs[1].Function.Name)
-	r.Equal("pillow_fort", defs[2].Function.Name)
+	r.Equal("propose_plan", defs[1].Function.Name)
+	r.Equal("blanket_fort", defs[2].Function.Name)
+	r.Equal("pillow_fort", defs[3].Function.Name)
 
 	reg.Unregister("blanket_fort")
 	_, ok := reg.Get("blanket_fort")

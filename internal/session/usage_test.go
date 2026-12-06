@@ -12,10 +12,10 @@ func TestRecordAndSummarizeUsage(t *testing.T) {
 	r := require.New(t)
 	store := openTestStore(t)
 
-	// Verify usage table is not created until lazily migrated, then created on first call.
+	// Verify usage table is migrated when the store is opened.
 	var tableCount int
 	r.NoError(store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage'`).Scan(&tableCount))
-	r.Equal(0, tableCount)
+	r.Equal(1, tableCount)
 
 	ts := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
 	records := []UsageRecord{

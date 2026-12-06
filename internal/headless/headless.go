@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -39,6 +38,7 @@ type Options struct {
 	Config          *config.Config
 	Permissions     *permissions.Resolver
 	Skills          *skills.Registry
+	ToolRegistry    *tools.Registry
 	LLMClient       *llm.Client
 	SystemContext   llm.SystemContext
 	HistoryStore    *history.Store
@@ -82,8 +82,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	fsm := agent.NewFSM(cfg, opts.Permissions, opts.Skills, opts.WorkingDir, opts.VCSRoot, "", nil, 0)
+	if opts.ToolRegistry != nil {
+		fsm.Tools = opts.ToolRegistry
+	}
 	if opts.Model != "" {
 		fsm.ActiveModel = opts.Model
+		fsm.ModelOverridden = true
 	}
 
 	r := &runner{
@@ -217,6 +221,17 @@ func (r *runner) drive(ctx context.Context, prompt string) error {
 		case agent.StateConfirmDanger:
 			r.fsm.State = agent.StateIdle
 			return nil
+		case agent.StateReviewPlan:
+			if r.fsm.ActivePlan != nil {
+				r.fsm.Events = append(r.fsm.Events, agent.ConversationEvent{
+					Kind:    agent.EventOutOfBand,
+					Content: r.fsm.ActivePlan.FormatSummary(),
+				})
+				r.fsm.ActivePlan = nil
+				r.fsm.PlanCursor = 0
+			}
+			r.fsm.State = agent.StateIdle
+			return nil
 		case agent.StateAwaitingPermission:
 			pending = append(pending, r.fsm.ResolvePermission(agent.PermDeny)...)
 		case agent.StateError:
@@ -327,7 +342,8 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 		return nil, fmt.Errorf("exceeded maximum stream turns (%d)", maxStreamTurns)
 	}
 
-	ep, apiKey, err := r.resolveEndpoint(ctx)
+	activeModel := r.fsm.EffectiveModel(strings.TrimSpace(r.opts.SystemContext.CurrentBuffer) != "")
+	ep, apiKey, err := r.resolveEndpoint(ctx, activeModel)
 	if err != nil {
 		r.persistEffects(r.fsm.OnStreamError(err))
 		return nil, err
@@ -353,7 +369,7 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 	if r.cfg != nil {
 		caps = r.cfg.Capabilities
 	}
-	toolDefs := llm.ToolDefinitions(caps, hasHistory, hasSkills)
+	toolDefs := r.fsm.ToolRegistry().Definitions(caps, hasHistory, hasSkills)
 
 	var streamEvents []llm.StreamEvent
 	err = r.opts.LLMClient.StreamChat(ctx, ep, apiKey, llm.ChatRequest{
@@ -375,6 +391,19 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 			r.fsm.OnTextDelta(ev.Text)
 		case llm.EventToolCallsReady:
 			effects = append(effects, r.fsm.OnToolCallsReady(ev.ToolCalls)...)
+		case llm.EventUsage:
+			if ev.Usage != nil && r.opts.SessionStore != nil && r.opts.SessionID != "" {
+				prov, _ := llm.ParseProvider(ep.Provider)
+				_ = r.opts.SessionStore.RecordUsage(session.UsageRecord{
+					SessionID:        r.opts.SessionID,
+					Model:            ep.Model,
+					Provider:         string(prov),
+					PromptTokens:     ev.Usage.PromptTokens,
+					CompletionTokens: ev.Usage.CompletionTokens,
+					CachedTokens:     ev.Usage.CachedTokens,
+					CostUSD:          ev.Usage.EstimatedCostUSD,
+				})
+			}
 		case llm.EventDone:
 			effects = append(effects, r.fsm.OnStreamDone()...)
 		case llm.EventError:
@@ -388,14 +417,14 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 	return effects, nil
 }
 
-func (r *runner) resolveEndpoint(ctx context.Context) (config.ResolvedEndpoint, string, error) {
+func (r *runner) resolveEndpoint(ctx context.Context, modelName string) (config.ResolvedEndpoint, string, error) {
 	if r.opts.ResolveEndpoint != nil {
-		return r.opts.ResolveEndpoint(ctx, r.fsm.ActiveModel)
+		return r.opts.ResolveEndpoint(ctx, modelName)
 	}
 	if r.cfg == nil {
 		return config.ResolvedEndpoint{}, "", errors.New("LLM endpoint resolver or config is required")
 	}
-	ep := r.cfg.ResolveModel(r.fsm.ActiveModel)
+	ep := r.cfg.ResolveModel(modelName)
 	key, err := ep.APIKey.Resolve(ctx)
 	if err != nil {
 		return config.ResolvedEndpoint{}, "", err
@@ -404,67 +433,21 @@ func (r *runner) resolveEndpoint(ctx context.Context) (config.ResolvedEndpoint, 
 }
 
 func (r *runner) executeTool(ctx context.Context, tc agent.PendingToolCall) tools.Outcome {
-	var args map[string]any
-	_ = json.Unmarshal([]byte(tc.ArgsJSON), &args)
-
-	switch tc.Name {
-	case "read_file":
-		p, _ := args["file_path"].(string)
-		offset := intArg(args, "offset", 0)
-		limit := intArg(args, "limit", 100)
-		out := tools.ReadFile(resolvePathInDir(p, r.opts.WorkingDir), offset, limit, r.tracker)
-		if !out.IsError && r.opts.SessionStore != nil && r.opts.SessionID != "" {
-			if raw, err := r.tracker.MarshalJSON(); err == nil {
-				_ = r.opts.SessionStore.SetMetadata(r.opts.SessionID, "file_tracker", string(raw))
-			}
-		}
-		return out
-
-	case "edit_file":
-		p, _ := args["file_path"].(string)
-		oldS, _ := args["old_string"].(string)
-		newS, _ := args["new_string"].(string)
-		replaceAll, _ := args["replace_all"].(bool)
-		return tools.EditFile(resolvePathInDir(p, r.opts.WorkingDir), oldS, newS, replaceAll, r.tracker, r.opts.SnapshotStore)
-
-	case "write_file":
-		p, _ := args["file_path"].(string)
-		content, _ := args["content"].(string)
-		overwrite, _ := args["overwrite"].(bool)
-		return tools.WriteFile(resolvePathInDir(p, r.opts.WorkingDir), content, overwrite, r.tracker, r.opts.SnapshotStore)
-
-	case "shell_history":
-		q, _ := args["query"].(string)
-		limit := intArg(args, "limit", 10)
-		return tools.SearchHistory(q, limit, r.opts.HistoryStore)
-
-	case "load_skill":
-		name, _ := args["name"].(string)
-		return tools.LoadSkill(ctx, name, r.opts.Skills, r.opts.WorkingDir)
-
-	case "execute_shell_command":
-		cmdStr, _ := args["command"].(string)
-		dir, _ := args["dir"].(string)
-		if dir == "" {
-			dir = r.opts.WorkingDir
-		} else {
-			dir = resolvePathInDir(dir, r.opts.WorkingDir)
-		}
-		sh, _ := args["shell"].(string)
-		if sh == "" {
-			sh = r.opts.UserShell
-		}
-		timeout := intArg(args, "timeout", 30)
-		return tools.ExecuteShellStreaming(ctx, tools.ShellCall{
-			Command:     cmdStr,
-			Dir:         dir,
-			Shell:       sh,
-			TimeoutSecs: timeout,
-		}, nil)
-
-	default:
-		return tools.Outcome{Content: fmt.Sprintf("Unknown tool: %s", tc.Name), IsError: true}
+	env := tools.ExecEnv{
+		WorkDir:   r.opts.WorkingDir,
+		UserShell: r.opts.UserShell,
+		Tracker:   r.tracker,
+		Snapshots: r.opts.SnapshotStore,
+		History:   r.opts.HistoryStore,
+		Skills:    r.opts.Skills,
 	}
+	out := r.fsm.ToolRegistry().Execute(ctx, tc.Name, tc.ArgsJSON, env)
+	if tc.Name == "read_file" && !out.IsError && r.opts.SessionStore != nil && r.opts.SessionID != "" {
+		if raw, err := r.tracker.MarshalJSON(); err == nil {
+			_ = r.opts.SessionStore.SetMetadata(r.opts.SessionID, "file_tracker", string(raw))
+		}
+	}
+	return out
 }
 
 func (r *runner) persistEffects(effects []agent.Effect) {
@@ -597,24 +580,4 @@ func parseShellOutcome(outcome tools.Outcome) (stdout, stderr string) {
 		}
 	}
 	return stdout, stderr
-}
-
-func resolvePathInDir(p, workingDir string) string {
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" || workingDir == "" || filepath.IsAbs(trimmed) ||
-		trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "$") {
-		return p
-	}
-	return filepath.Join(workingDir, trimmed)
-}
-
-func intArg(m map[string]any, key string, def int) int {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return def
-	}
-	if f, ok := v.(float64); ok {
-		return int(f)
-	}
-	return def
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -20,8 +21,11 @@ import (
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/mcp"
+	"github.com/rselbach/asksh/internal/memory"
 	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/runbook"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/setup"
 	"github.com/rselbach/asksh/internal/shellinit"
@@ -80,6 +84,14 @@ func run(args []string) error {
 			return runSearch(args[1:], os.Stdout)
 		case "export":
 			return runExport(args[1:], os.Stdout)
+		case "run":
+			return runRunbook(args[1:], os.Stdin, os.Stdout)
+		case "runbooks":
+			return runRunbooks(args[1:], os.Stdout)
+		case "memory":
+			return runMemory(args[1:], os.Stdout)
+		case "stats":
+			return runStats(args[1:], os.Stdout)
 		}
 	}
 	return runInline(args)
@@ -98,6 +110,10 @@ Usage:
   asksh sessions [--all] [--limit N]          List recorded sessions
   asksh search <query> [--limit N]            Search session history
   asksh export <session-id> [--format md|sh]  Export a session as Markdown or shell script
+  asksh run <name> [key=val...] [--yolo]      Execute a saved markdown runbook
+  asksh runbooks                              List available runbooks
+  asksh memory [list|set <k> <v>|rm <k>]      Inspect or update procedural memory
+  asksh stats [--session id]                  Show token usage and estimated cost
   asksh setup [--config path]                 Run interactive configuration wizard
   asksh init <zsh|bash|fish>                  Print shell keybinding integration
   asksh update                                Update asksh to the latest release
@@ -443,6 +459,263 @@ func runExport(args []string, w io.Writer) error {
 	return nil
 }
 
+func effectiveProjectRoot(cwd, vcsRoot string) string {
+	if vcsRoot != "" {
+		return vcsRoot
+	}
+	return cwd
+}
+
+func runRunbook(args []string, stdin *os.File, w io.Writer) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var yolo bool
+	fs.BoolVar(&yolo, "yolo", false, "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) == 0 {
+		return errors.New("usage: asksh run <name> [key=val...] [--yolo]")
+	}
+
+	name := strings.TrimSpace(pos[0])
+	if name == "" {
+		return errors.New("usage: asksh run <name> [key=val...] [--yolo]")
+	}
+	values := make(map[string]string, len(pos)-1)
+	for _, raw := range pos[1:] {
+		k, v, ok := strings.Cut(raw, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("invalid parameter %q (expected key=value)", raw)
+		}
+		values[strings.TrimSpace(k)] = v
+	}
+
+	cwd, _ := os.Getwd()
+	vcsRoot := paths.VCSRoot(cwd)
+	reg := runbook.Discover(effectiveProjectRoot(cwd, vcsRoot), paths.GlobalRunbooksDir())
+	rb, ok := reg.Get(name)
+	if !ok {
+		return fmt.Errorf("runbook %q not found", name)
+	}
+
+	perms, err := permissions.NewResolver(cwd, paths.GlobalPermissionsFile())
+	if err != nil {
+		return fmt.Errorf("loading permissions: %w", err)
+	}
+
+	interactive := isCharDevice(stdin)
+	reader := bufio.NewReader(stdin)
+	approve := func(step runbook.StepDef, cmdStr string, report permissions.PreflightReport) bool {
+		if yolo {
+			return true
+		}
+		if !interactive {
+			return false
+		}
+		label := step.Title
+		if label == "" {
+			label = cmdStr
+		}
+		_, _ = fmt.Fprintf(w, "Approve %q (`%s`) [risk: %s]? [y/N]: ", label, cmdStr, report.Level)
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && len(line) == 0 {
+			return false
+		}
+		ans := strings.ToLower(strings.TrimSpace(line))
+		return ans == "y" || ans == "yes"
+	}
+
+	res, runErr := runbook.Run(context.Background(), rb, values, cwd, perms, approve, nil)
+	for _, sr := range res.Steps {
+		label := sr.Title
+		if label == "" {
+			label = sr.Command
+		}
+		switch {
+		case sr.Skipped && sr.Error == "":
+			_, _ = fmt.Fprintf(w, "- [skipped] %s\n", label)
+		case sr.Error != "":
+			_, _ = fmt.Fprintf(w, "✗ %s: %s\n", label, sr.Error)
+		default:
+			_, _ = fmt.Fprintf(w, "✓ %s\n", label)
+		}
+		if sr.Stdout != "" {
+			_, _ = fmt.Fprintln(w, sr.Stdout)
+		}
+		if sr.Stderr != "" {
+			_, _ = fmt.Fprintln(w, sr.Stderr)
+		}
+	}
+	if runErr != nil {
+		return runErr
+	}
+	if !res.Success {
+		return fmt.Errorf("runbook %q failed", rb.Name)
+	}
+	return nil
+}
+
+func runRunbooks(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("runbooks", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh runbooks")
+	}
+
+	cwd, _ := os.Getwd()
+	vcsRoot := paths.VCSRoot(cwd)
+	reg := runbook.Discover(effectiveProjectRoot(cwd, vcsRoot), paths.GlobalRunbooksDir())
+	all := reg.All()
+	if len(all) == 0 {
+		_, _ = fmt.Fprintln(w, "No runbooks found.")
+		return nil
+	}
+
+	for _, rb := range all {
+		desc := rb.Description
+		if desc != "" {
+			desc = " — " + desc
+		}
+		_, _ = fmt.Fprintf(w, "%s  (%d steps)  %s%s\n", rb.Name, len(rb.Steps), paths.DisplayFromHome(rb.SourcePath), desc)
+	}
+	return nil
+}
+
+func runMemory(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("memory", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var global bool
+	fs.BoolVar(&global, "global", false, "")
+	fs.BoolVar(&global, "g", false, "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return errors.New("usage: asksh memory [list|set <key> <value>|rm <key>] [--global]")
+	}
+
+	cwd, _ := os.Getwd()
+	vcsRoot := paths.VCSRoot(cwd)
+	projectRoot := effectiveProjectRoot(cwd, vcsRoot)
+	var projectFile string
+	if permissions.DetectProjectScope(vcsRoot, cwd) != permissions.ScopeHome {
+		projectFile = paths.ProjectMemoryFile(projectRoot)
+	}
+	globalFile := paths.GlobalMemoryFile()
+
+	store, err := memory.Load(projectFile, globalFile)
+	if err != nil {
+		return err
+	}
+
+	targetFile := globalFile
+	scopeLabel := memory.ScopeGlobal
+	if !global && projectFile != "" {
+		targetFile = projectFile
+		scopeLabel = memory.ScopeProject
+	}
+
+	action := "list"
+	if len(pos) > 0 {
+		action = pos[0]
+	}
+
+	switch action {
+	case "list":
+		if len(pos) > 1 {
+			return errors.New("usage: asksh memory [list|set <key> <value>|rm <key>] [--global]")
+		}
+		entries := store.List()
+		if len(entries) == 0 {
+			_, _ = fmt.Fprintln(w, "No memory entries.")
+			return nil
+		}
+		for _, e := range entries {
+			_, _ = fmt.Fprintf(w, "[%s] %s = %s\n", e.Scope, e.Key, e.Value)
+		}
+		return nil
+
+	case "set":
+		if len(pos) < 3 {
+			return errors.New("usage: asksh memory set <key> <value> [--global]")
+		}
+		key := strings.TrimSpace(pos[1])
+		val := strings.Join(pos[2:], " ")
+		if err := store.Set(targetFile, key, val); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(w, "Saved %s memory %q = %q.\n", scopeLabel, key, val)
+		return nil
+
+	case "rm":
+		if len(pos) != 2 {
+			return errors.New("usage: asksh memory rm <key> [--global]")
+		}
+		key := strings.TrimSpace(pos[1])
+		existed, err := store.Delete(targetFile, key)
+		if err != nil {
+			return err
+		}
+		if !existed {
+			_, _ = fmt.Fprintf(w, "Memory key %q not found (%s).\n", key, scopeLabel)
+			return nil
+		}
+		_, _ = fmt.Fprintf(w, "Removed %s memory %q.\n", scopeLabel, key)
+		return nil
+
+	default:
+		return errors.New("usage: asksh memory [list|set <key> <value>|rm <key>] [--global]")
+	}
+}
+
+func runStats(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var sessionID string
+	fs.StringVar(&sessionID, "session", "", "")
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) > 0 {
+		return errors.New("usage: asksh stats [--session id]")
+	}
+
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	if err != nil {
+		return fmt.Errorf("opening sessions database: %w", err)
+	}
+	defer func() {
+		_ = sessStore.Close()
+	}()
+
+	var (
+		sum   session.UsageSummary
+		label string
+	)
+	if strings.TrimSpace(sessionID) != "" {
+		sum, err = sessStore.SessionUsage(strings.TrimSpace(sessionID))
+		label = "Session " + strings.TrimSpace(sessionID)
+	} else {
+		sum, err = sessStore.TotalUsage()
+		label = "All sessions"
+	}
+	if err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(w, "%s\n", label)
+	_, _ = fmt.Fprintf(w, "  Requests:          %d\n", sum.RequestCount)
+	_, _ = fmt.Fprintf(w, "  Prompt tokens:     %d\n", sum.PromptTokens)
+	_, _ = fmt.Fprintf(w, "  Cached tokens:     %d\n", sum.CachedTokens)
+	_, _ = fmt.Fprintf(w, "  Completion tokens: %d\n", sum.CompletionTokens)
+	_, _ = fmt.Fprintf(w, "  Total tokens:      %d\n", sum.TotalTokens)
+	_, _ = fmt.Fprintf(w, "  Estimated cost:    $%.4f\n", sum.CostUSD)
+	return nil
+}
+
 func runRecord(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -631,6 +904,15 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	}
 
 	ep := cfg.ResolveModel("")
+	if strings.TrimSpace(ep.Model) == "" && cfg.Routing.Enabled {
+		fallbackTarget := strings.TrimSpace(cfg.Routing.FastModel)
+		if fallbackTarget == "" {
+			fallbackTarget = strings.TrimSpace(cfg.Routing.StrongModel)
+		}
+		if fallbackTarget != "" {
+			ep = cfg.ResolveModel(fallbackTarget)
+		}
+	}
 	if strings.TrimSpace(ep.BaseURL) == "" {
 		return fmt.Errorf(
 			"no base_url configured; run 'asksh setup' or set `base_url` in %s or ASKSH_BASE_URL (or pass --base-url)",
@@ -663,12 +945,52 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		}
 	}
 
-	projectRoot := vcsRoot
-	if projectRoot == "" {
-		projectRoot = cwd
-	}
+	projectRoot := effectiveProjectRoot(cwd, vcsRoot)
 	skillReg := skills.Discover(projectRoot, paths.GlobalSkillsDir())
 	skillSummaries, skillOverflow := skillReg.ModelSummaries(skills.DefaultBudgetChars)
+
+	var projectMemFile string
+	if permissions.DetectProjectScope(vcsRoot, cwd) != permissions.ScopeHome {
+		projectMemFile = paths.ProjectMemoryFile(projectRoot)
+	}
+	memStore, memErr := memory.Load(projectMemFile, paths.GlobalMemoryFile())
+	if memErr != nil {
+		logger.Printf("memory load error: %v", memErr)
+	}
+	var memPrompt string
+	if memStore != nil {
+		memPrompt = memStore.FormatForPrompt(memory.DefaultPromptBudgetChars)
+	}
+
+	toolReg := tools.NewDefaultRegistry()
+	if len(cfg.MCPServers) > 0 {
+		mcpMgr := mcp.NewManager()
+		defer func() {
+			_ = mcpMgr.Close()
+		}()
+		mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		srvCfgs := make([]mcp.ServerConfig, len(cfg.MCPServers))
+		for i, s := range cfg.MCPServers {
+			srvCfgs[i] = mcp.ServerConfig{
+				Name:      s.Name,
+				Transport: s.Transport,
+				Command:   s.Command,
+				Args:      s.Args,
+				Env:       s.Env,
+				URL:       s.URL,
+				Headers:   s.Headers,
+			}
+		}
+		for _, connErr := range mcpMgr.ConnectAll(mcpCtx, srvCfgs) {
+			logger.Printf("mcp connect warning: %v", connErr)
+			fmt.Fprintf(os.Stderr, "asksh: warning: %v\n", connErr)
+		}
+		if listErr := mcp.RegisterTools(toolReg, mcpMgr, mcpCtx); listErr != nil {
+			logger.Printf("mcp list tools warning: %v", listErr)
+			fmt.Fprintf(os.Stderr, "asksh: warning: %v\n", listErr)
+		}
+		mcpCancel()
+	}
 
 	globalPerm := paths.GlobalPermissionsFile()
 	permResolver, err := permissions.NewResolver(cwd, globalPerm)
@@ -771,6 +1093,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		RecentCommands: recentCommands,
 		LastFailure:    lastFailure,
 		AmbientContext: amb.Format(),
+		Memory:         memPrompt,
 		CurrentBuffer:  buffer,
 		Skills:         skillSummaries,
 		SkillsOverflow: skillOverflow,
@@ -794,6 +1117,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 			Config:        cfg,
 			Permissions:   permResolver,
 			Skills:        skillReg,
+			ToolRegistry:  toolReg,
 			LLMClient:     llm.NewClient(),
 			SystemContext: sysCtx,
 			HistoryStore:  histStore,
@@ -849,17 +1173,20 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	}
 
 	deps := tui.Deps{
-		ConfigPath:    configPath,
-		SessionID:     sessionID,
-		ResumeNotice:  resumeNotice,
-		InitialPrompt: initialPrompt,
-		LLMClient:     llm.NewClient(),
-		SystemContext: sysCtx,
-		HistoryStore:  histStore,
-		SessionStore:  sessStore,
-		FileTracker:   tracker,
-		SnapshotStore: snapshotStore,
-		UserShell:     userShell,
+		ConfigPath:      configPath,
+		SessionID:       sessionID,
+		ResumeNotice:    resumeNotice,
+		InitialPrompt:   initialPrompt,
+		ModelOverridden: model != "",
+		LLMClient:       llm.NewClient(),
+		SystemContext:   sysCtx,
+		HistoryStore:    histStore,
+		SessionStore:    sessStore,
+		MemoryStore:     memStore,
+		ToolRegistry:    toolReg,
+		FileTracker:     tracker,
+		SnapshotStore:   snapshotStore,
+		UserShell:       userShell,
 		ResolvedAuthor: func(ctx context.Context, modelName string) (config.ResolvedEndpoint, string, error) {
 			resolved := cfg.ResolveModel(modelName)
 			key, err := resolved.APIKey.Resolve(ctx)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -127,6 +128,18 @@ func (e ConversationEvent) AsSuggestedCommand() (SuggestedCommand, bool) {
 		sc = ApplyPreflight(sc, *e.Preflight)
 	}
 	return sc, true
+}
+
+// AsProposedPlan extracts a parsed Plan if e is a valid propose_plan ToolCall.
+func (e ConversationEvent) AsProposedPlan() (*plan.Plan, bool) {
+	if e.Kind != EventToolCall || e.ToolName != "propose_plan" {
+		return nil, false
+	}
+	p, err := plan.ParsePlan(e.ToolArgs, "")
+	if err != nil {
+		return nil, false
+	}
+	return p, true
 }
 
 // MarshalPayload serializes an event's JSON payload for SQLite persistence.

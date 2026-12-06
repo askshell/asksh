@@ -118,7 +118,10 @@ CREATE TABLE IF NOT EXISTS metadata (
 	if err := backfillEventsFTS(db); err != nil {
 		return err
 	}
-	return migrateTelemetry(db)
+	if err := migrateTelemetry(db); err != nil {
+		return err
+	}
+	return migrateUsage(db)
 }
 
 // backfillEventsFTS indexes any existing events rows not yet present in events_fts.

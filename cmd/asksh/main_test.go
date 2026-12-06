@@ -15,6 +15,9 @@ import (
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/memory"
+	"github.com/rselbach/asksh/internal/paths"
+	"github.com/rselbach/asksh/internal/runbook"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/rselbach/asksh/internal/updater"
@@ -479,4 +482,170 @@ func TestRunInlineBufferFlagAndTelemetryContext(t *testing.T) {
 	var decoded headless.Result
 	r.NoError(json.Unmarshal(out.Bytes(), &decoded))
 	r.Equal("awk '{print $1}' rosters.txt", decoded.Command)
+}
+
+func TestRunRunbooksMemoryAndStatsSubcommands(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	work := filepath.Join(home, "greendale-repo")
+	r.NoError(os.MkdirAll(filepath.Join(work, ".git"), 0o755))
+	t.Chdir(work)
+
+	// Save a parameterized runbook in the project directory.
+	_, err := runbook.Save(paths.ProjectRunbooksDir(work), runbook.Runbook{
+		Name:        "greet-student",
+		Description: "Greet a Greendale student",
+		Params: []runbook.ParamDef{
+			{Name: "student", Required: true},
+		},
+		Steps: []runbook.StepDef{
+			{Title: "Say hello", Command: "echo hello {{student}}", Verify: "true"},
+		},
+	})
+	r.NoError(err)
+
+	var listOut bytes.Buffer
+	r.NoError(runRunbooks(nil, &listOut))
+	r.Contains(listOut.String(), "greet-student")
+	r.Contains(listOut.String(), "1 steps")
+
+	devNull, err := os.Open(os.DevNull)
+	r.NoError(err)
+	defer func() {
+		_ = devNull.Close()
+	}()
+
+	// Non-interactive run without --yolo rejects approval safely.
+	r.Error(runRunbook([]string{"greet-student", "student=Troy Barnes"}, devNull, &bytes.Buffer{}))
+
+	// With --yolo runs deterministically and substitutes safely.
+	var runOut bytes.Buffer
+	r.NoError(runRunbook([]string{"greet-student", "student=Troy Barnes", "--yolo"}, devNull, &runOut))
+	r.Contains(runOut.String(), "✓ Say hello")
+	r.Contains(runOut.String(), "hello Troy Barnes")
+
+	// Missing required param or unknown runbook fails cleanly.
+	r.Error(runRunbook([]string{"greet-student", "--yolo"}, devNull, &bytes.Buffer{}))
+	r.Error(runRunbook([]string{"nonexistent", "--yolo"}, devNull, &bytes.Buffer{}))
+
+	// Memory set/list/rm (project + global).
+	var memOut bytes.Buffer
+	r.NoError(runMemory([]string{"set", "build_cmd", "go", "test", "./..."}, &memOut))
+	r.Contains(memOut.String(), "Saved project memory")
+
+	memOut.Reset()
+	r.NoError(runMemory([]string{"set", "--global", "editor", "nvim"}, &memOut))
+	r.Contains(memOut.String(), "Saved global memory")
+
+	memOut.Reset()
+	r.NoError(runMemory([]string{"list"}, &memOut))
+	r.Contains(memOut.String(), "[project] build_cmd = go test ./...")
+	r.Contains(memOut.String(), "[global] editor = nvim")
+
+	memOut.Reset()
+	r.NoError(runMemory([]string{"rm", "build_cmd"}, &memOut))
+	r.Contains(memOut.String(), "Removed project memory")
+
+	// Stats subcommand reports per-session and all-time usage.
+	sessStore, err := session.Open(paths.SessionsDBPath())
+	r.NoError(err)
+	r.NoError(sessStore.RecordUsage(session.UsageRecord{
+		SessionID:        "sess_stats_1",
+		Model:            "gpt-4o-mini",
+		Provider:         "openai",
+		PromptTokens:     400,
+		CompletionTokens: 100,
+		CachedTokens:     50,
+		CostUSD:          0.0012,
+	}))
+	r.NoError(sessStore.RecordUsage(session.UsageRecord{
+		SessionID:        "sess_stats_2",
+		Model:            "claude-sonnet-4",
+		Provider:         "anthropic",
+		PromptTokens:     600,
+		CompletionTokens: 200,
+		CostUSD:          0.0048,
+	}))
+	r.NoError(sessStore.Close())
+
+	var statsOut bytes.Buffer
+	r.NoError(runStats([]string{"--session", "sess_stats_1"}, &statsOut))
+	r.Contains(statsOut.String(), "Session sess_stats_1")
+	r.Contains(statsOut.String(), "Total tokens:      500")
+	r.Contains(statsOut.String(), "$0.0012")
+
+	statsOut.Reset()
+	r.NoError(runStats(nil, &statsOut))
+	r.Contains(statsOut.String(), "All sessions")
+	r.Contains(statsOut.String(), "Total tokens:      1300")
+	r.Contains(statsOut.String(), "$0.0060")
+}
+
+func TestRunInlineInjectsMemoryAndToleratesFailingMCP(t *testing.T) {
+	r := require.New(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ASKSH_CONFIG_DIR", filepath.Join(home, "cfg"))
+	t.Setenv("ASKSH_DATA_DIR", filepath.Join(home, "data"))
+
+	work := filepath.Join(home, "greendale-app")
+	r.NoError(os.MkdirAll(filepath.Join(work, ".git"), 0o755))
+	t.Chdir(work)
+
+	// Persist a project memory entry.
+	memStore, err := memory.Load(paths.ProjectMemoryFile(work), paths.GlobalMemoryFile())
+	r.NoError(err)
+	r.NoError(memStore.Set(paths.ProjectMemoryFile(work), "deploy_target", "fly-greendale"))
+
+	// Write config with a broken MCP server to verify clean warning without aborting.
+	cfgPath := filepath.Join(home, "cfg", "config.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	r.NoError(os.WriteFile(cfgPath, []byte(`
+[[mcp_servers]]
+name = "broken-city-college"
+transport = "http"
+url = "http://127.0.0.1:1/unreachable"
+`), 0o600))
+
+	var seenSystem string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				seenSystem = m.Content
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"fly status\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	devNull, err := os.Open(os.DevNull)
+	r.NoError(err)
+	defer func() {
+		_ = devNull.Close()
+	}()
+
+	var out bytes.Buffer
+	r.NoError(runInlineWithIO([]string{
+		"--base-url", srv.URL + "/v1",
+		"--api-key", "test-key",
+		"--model", "troy-model",
+		"--config", cfgPath,
+		"-p",
+		"check deploy",
+	}, devNull, &out))
+
+	r.Contains(seenSystem, "Procedural memory:")
+	r.Contains(seenSystem, "deploy_target: fly-greendale")
+	r.Equal("fly status\n", out.String())
 }

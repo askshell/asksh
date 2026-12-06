@@ -15,8 +15,11 @@ import (
 	"github.com/rselbach/asksh/internal/config"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/memory"
 	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/plan"
+	"github.com/rselbach/asksh/internal/runbook"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/skills"
 	"github.com/rselbach/asksh/internal/tools"
@@ -39,20 +42,23 @@ type Result struct {
 
 // Deps bundles external dependencies used by the TUI driver.
 type Deps struct {
-	ConfigPath     string
-	SessionID      string
-	ResumeNotice   string
-	InitialPrompt  string
-	LLMClient      *llm.Client
-	SystemContext  llm.SystemContext
-	HistoryStore   *history.Store
-	SessionStore   *session.Store
-	FileTracker    *tools.FileReadTracker
-	SnapshotStore  *tools.SnapshotStore
-	UserShell      string
-	ResolvedAuthor func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error)
-	UpdateNotice   *UpdateNotice
-	CheckUpdate    func(ctx context.Context) *UpdateNotice
+	ConfigPath      string
+	SessionID       string
+	ResumeNotice    string
+	InitialPrompt   string
+	ModelOverridden bool
+	LLMClient       *llm.Client
+	SystemContext   llm.SystemContext
+	HistoryStore    *history.Store
+	SessionStore    *session.Store
+	MemoryStore     *memory.Store
+	ToolRegistry    *tools.Registry
+	FileTracker     *tools.FileReadTracker
+	SnapshotStore   *tools.SnapshotStore
+	UserShell       string
+	ResolvedAuthor  func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error)
+	UpdateNotice    *UpdateNotice
+	CheckUpdate     func(ctx context.Context) *UpdateNotice
 }
 
 type slashCommand struct {
@@ -60,9 +66,17 @@ type slashCommand struct {
 	description string
 }
 
+type streamPacket struct {
+	ev       llm.StreamEvent
+	model    string
+	provider string
+}
+
 type streamMsg struct {
-	gen int
-	ev  llm.StreamEvent
+	gen      int
+	model    string
+	provider string
+	ev       llm.StreamEvent
 }
 
 type streamWatchClosedMsg struct {
@@ -77,6 +91,12 @@ type toolPreviewMsg struct {
 type toolDoneMsg struct {
 	toolID  string
 	outcome tools.Outcome
+}
+
+type planStepDoneMsg struct {
+	stepIdx  int
+	exitCode int
+	output   string
 }
 
 type dangerTimeoutMsg struct {
@@ -110,14 +130,24 @@ type Model struct {
 
 	streamGen    int
 	streamCancel context.CancelFunc
-	streamCh     chan llm.StreamEvent
+	streamCh     chan streamPacket
 
+	sessionUsage session.UsageSummary
 	toolCancels  map[string]context.CancelFunc
 	toolPreviews map[string]chan toolPreviewMsg
 }
 
 // NewModel creates a TUI Model ready for tea.NewProgram or headless testing.
 func NewModel(fsm *agent.FSM, deps Deps) *Model {
+	if deps.ToolRegistry != nil {
+		fsm.Tools = deps.ToolRegistry
+	} else if fsm.Tools == nil {
+		fsm.Tools = tools.NewDefaultRegistry()
+	}
+	if deps.ModelOverridden {
+		fsm.ModelOverridden = true
+	}
+
 	cmds := []slashCommand{
 		{name: "help", description: "Show commands and keybindings"},
 		{name: "new", description: "Archive the current session and start fresh"},
@@ -129,6 +159,9 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 		{name: "resume", description: "Resume a previous session"},
 		{name: "fork", description: "Fork the current session into a new session"},
 		{name: "export", description: "Export session as Markdown or shell script"},
+		{name: "save-runbook", description: "Save session commands as a reusable runbook"},
+		{name: "remember", description: "Save a procedural memory entry (key=value)"},
+		{name: "cost", description: "Show token usage and estimated cost"},
 	}
 	if fsm.Skills != nil {
 		for _, s := range fsm.Skills.All() {
@@ -209,6 +242,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds := m.applyEffects(effs)
 			cmds = append(cmds, waitStreamMsg(msg.gen, m.streamCh))
 			return m, tea.Batch(cmds...)
+		case llm.EventUsage:
+			if msg.ev.Usage != nil {
+				m.recordUsage(msg.model, msg.provider, *msg.ev.Usage)
+			}
+			return m, waitStreamMsg(msg.gen, m.streamCh)
 		case llm.EventDone:
 			m.streamCancel = nil
 			effs := m.fsm.OnStreamDone()
@@ -239,6 +277,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		delete(m.toolCancels, msg.toolID)
 		delete(m.toolPreviews, msg.toolID)
 		effs := m.fsm.OnToolCompleted(msg.toolID, msg.outcome)
+		return m, tea.Batch(m.applyEffects(effs)...)
+
+	case planStepDoneMsg:
+		delete(m.toolCancels, "plan")
+		effs := m.fsm.OnPlanStepCompleted(msg.stepIdx, msg.exitCode, msg.output)
 		return m, tea.Batch(m.applyEffects(effs)...)
 
 	case tea.PasteMsg:
@@ -316,6 +359,21 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				return m, tea.Batch(m.applyEffects(m.fsm.SelectModel(chosen))...)
 			}
+		case "esc":
+			return m, tea.Batch(m.applyEffects(m.fsm.Cancel())...)
+		}
+		return m, nil
+
+	case agent.StateReviewPlan:
+		switch keyStr {
+		case "up", "k":
+			m.fsm.MovePlanCursor(-1)
+		case "down", "j":
+			m.fsm.MovePlanCursor(1)
+		case "space", " ":
+			m.fsm.TogglePlanSkip()
+		case "enter":
+			return m, tea.Batch(m.applyEffects(m.fsm.ExecutePlanStep())...)
 		case "esc":
 			return m, tea.Batch(m.applyEffects(m.fsm.Cancel())...)
 		}
@@ -432,6 +490,7 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 
 		case agent.EffectArchiveSession:
 			m.pushedEvents = 0
+			m.sessionUsage = session.UsageSummary{}
 			if m.deps.SessionStore != nil && m.deps.SessionID != "" {
 				oldID := m.deps.SessionID
 				_ = m.deps.SessionStore.Archive(oldID)
@@ -464,6 +523,22 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 
 		case agent.EffectFix:
 			cmds = append(cmds, m.handleFixEffect(eff.Args)...)
+
+		case agent.EffectSaveRunbook:
+			m.handleSaveRunbookEffect(eff.Args)
+
+		case agent.EffectRemember:
+			m.handleRememberEffect(eff.Args)
+
+		case agent.EffectCost:
+			m.handleCostEffect()
+
+		case agent.EffectExecutePlanStep:
+			cmds = append(cmds, m.executePlanStepCmd(eff.PlanStepIdx, eff.PlanStep))
+			if !startedSpinner {
+				cmds = append(cmds, tickSpinner())
+				startedSpinner = true
+			}
 
 		case agent.EffectSaveModel:
 			if m.deps.ConfigPath != "" {
@@ -752,6 +827,9 @@ func (m *Model) handleResumeSessionEffect(targetID string) {
 	m.fsm.LastError = ""
 	m.fsm.Queue = nil
 	m.fsm.CurrentToolIdx = 0
+	m.fsm.ActivePlan = nil
+	m.fsm.PlanCursor = 0
+	m.sessionUsage = session.UsageSummary{}
 	m.fsm.SessionFileAllowed = make(map[string]bool)
 	m.fsm.State = agent.StateIdle
 
@@ -832,6 +910,237 @@ func (m *Model) handleExportSessionEffect(format string) {
 	}
 }
 
+func (m *Model) recordUsage(model, provider string, u llm.Usage) {
+	m.sessionUsage.PromptTokens += u.PromptTokens
+	m.sessionUsage.CompletionTokens += u.CompletionTokens
+	m.sessionUsage.CachedTokens += u.CachedTokens
+	m.sessionUsage.TotalTokens += u.PromptTokens + u.CompletionTokens
+	m.sessionUsage.CostUSD += u.EstimatedCostUSD
+	m.sessionUsage.RequestCount++
+
+	if m.deps.SessionStore != nil && m.deps.SessionID != "" {
+		_ = m.deps.SessionStore.RecordUsage(session.UsageRecord{
+			SessionID:        m.deps.SessionID,
+			Model:            model,
+			Provider:         provider,
+			PromptTokens:     u.PromptTokens,
+			CompletionTokens: u.CompletionTokens,
+			CachedTokens:     u.CachedTokens,
+			CostUSD:          u.EstimatedCostUSD,
+		})
+	}
+}
+
+func (m *Model) handleSaveRunbookEffect(name string) {
+	cmds := extractSessionCommands(m.fsm.Events)
+	if len(cmds) == 0 {
+		m.appendOutOfBand("No commands found in this session to save as a runbook.")
+		return
+	}
+	desc := firstUserPrompt(m.fsm.Events)
+	rb := runbook.Distill(name, desc, cmds)
+	dir := m.targetRunbookDir()
+	savedPath, err := runbook.Save(dir, rb)
+	if err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to save runbook: %v", err))
+		return
+	}
+	m.appendOutOfBand(fmt.Sprintf("Saved runbook `%s` (%d steps) to `%s`.", rb.Name, len(rb.Steps), paths.DisplayFromHome(savedPath)))
+}
+
+func (m *Model) targetRunbookDir() string {
+	if m.fsm.ProjectScope != permissions.ScopeHome {
+		root := m.fsm.VCSRoot
+		if root == "" {
+			root = m.fsm.WorkingDir
+		}
+		if dir := paths.ProjectRunbooksDir(root); dir != "" {
+			return dir
+		}
+	}
+	return paths.GlobalRunbooksDir()
+}
+
+func (m *Model) handleRememberEffect(args string) {
+	rawKey, rawVal, ok := strings.Cut(args, "=")
+	key := strings.TrimSpace(rawKey)
+	val := strings.TrimSpace(rawVal)
+	if !ok || key == "" {
+		m.appendOutOfBand("Usage: `/remember <key>=<value>`.")
+		return
+	}
+
+	var projectFile string
+	if m.fsm.ProjectScope != permissions.ScopeHome {
+		root := m.fsm.VCSRoot
+		if root == "" {
+			root = m.fsm.WorkingDir
+		}
+		projectFile = paths.ProjectMemoryFile(root)
+	}
+	globalFile := paths.GlobalMemoryFile()
+
+	store := m.deps.MemoryStore
+	if store == nil {
+		loaded, err := memory.Load(projectFile, globalFile)
+		if err != nil {
+			m.appendOutOfBand(fmt.Sprintf("Failed to load memory: %v", err))
+			return
+		}
+		store = loaded
+		m.deps.MemoryStore = store
+	}
+
+	targetFile := globalFile
+	scopeLabel := memory.ScopeGlobal
+	if projectFile != "" {
+		targetFile = projectFile
+		scopeLabel = memory.ScopeProject
+	}
+
+	if err := store.Set(targetFile, key, val); err != nil {
+		m.appendOutOfBand(fmt.Sprintf("Failed to save memory: %v", err))
+		return
+	}
+	m.deps.SystemContext.Memory = store.FormatForPrompt(memory.DefaultPromptBudgetChars)
+	m.appendOutOfBand(fmt.Sprintf("Remembered `%s` = %q (%s).", key, val, scopeLabel))
+}
+
+func (m *Model) handleCostEffect() {
+	sum := m.sessionUsage
+	var total session.UsageSummary
+	var hasTotal bool
+
+	if m.deps.SessionStore != nil && m.deps.SessionID != "" {
+		if sSum, err := m.deps.SessionStore.SessionUsage(m.deps.SessionID); err == nil && sSum.RequestCount > 0 {
+			sum = sSum
+		}
+		if tSum, err := m.deps.SessionStore.TotalUsage(); err == nil && tSum.RequestCount > 0 {
+			total = tSum
+			hasTotal = true
+		}
+	}
+
+	if sum.RequestCount == 0 && !hasTotal {
+		m.appendOutOfBand("No token usage recorded yet.")
+		return
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Session usage** (%d requests)\n", sum.RequestCount)
+	fmt.Fprintf(&b, "- Prompt tokens: %d (cached: %d)\n", sum.PromptTokens, sum.CachedTokens)
+	fmt.Fprintf(&b, "- Completion tokens: %d\n", sum.CompletionTokens)
+	fmt.Fprintf(&b, "- Total tokens: %d\n", sum.TotalTokens)
+	fmt.Fprintf(&b, "- Estimated cost: $%.4f", sum.CostUSD)
+	if hasTotal {
+		fmt.Fprintf(&b, "\n\n**All-time total** (%d requests, %d tokens): $%.4f", total.RequestCount, total.TotalTokens, total.CostUSD)
+	}
+	m.appendOutOfBand(b.String())
+}
+
+func extractSessionCommands(events []agent.ConversationEvent) []string {
+	resultsByID := make(map[string]agent.ConversationEvent)
+	for _, ev := range events {
+		if ev.Kind == agent.EventToolResult {
+			resultsByID[ev.ToolID] = ev
+		}
+	}
+
+	var cmds []string
+	for _, ev := range events {
+		if ev.Kind != agent.EventToolCall {
+			continue
+		}
+		if sc, ok := ev.AsSuggestedCommand(); ok {
+			cmds = append(cmds, sc.Command)
+			continue
+		}
+		if ev.ToolName == "execute_shell_command" {
+			res, done := resultsByID[ev.ToolID]
+			if !done || res.IsError || (res.ExitCode != nil && *res.ExitCode != 0) {
+				continue
+			}
+			var args struct {
+				Command string `json:"command"`
+			}
+			if err := json.Unmarshal([]byte(ev.ToolArgs), &args); err == nil && strings.TrimSpace(args.Command) != "" {
+				cmds = append(cmds, args.Command)
+			}
+		}
+	}
+	return cmds
+}
+
+func firstUserPrompt(events []agent.ConversationEvent) string {
+	for _, ev := range events {
+		if ev.Kind == agent.EventUserMessage && strings.TrimSpace(ev.Content) != "" {
+			line := strings.TrimSpace(ev.Content)
+			if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+				line = line[:idx]
+			}
+			return line
+		}
+	}
+	return "Distilled from asksh session"
+}
+
+func (m *Model) executePlanStepCmd(stepIdx int, step plan.Step) tea.Cmd {
+	if m.toolCancels == nil {
+		m.toolCancels = make(map[string]context.CancelFunc)
+	}
+	if prevCancel, exists := m.toolCancels["plan"]; exists {
+		prevCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.toolCancels["plan"] = cancel
+
+	workDir := m.fsm.WorkingDir
+	userShell := m.deps.UserShell
+
+	return func() tea.Msg {
+		out := tools.ExecuteShellStreaming(ctx, tools.ShellCall{
+			Command: step.Command,
+			Dir:     workDir,
+			Shell:   userShell,
+		}, nil)
+		exitCode := 0
+		if out.ExitCode != nil {
+			exitCode = *out.ExitCode
+		} else if out.IsError {
+			exitCode = 1
+		}
+		output := out.Content
+
+		if exitCode == 0 && strings.TrimSpace(step.VerifyCommand) != "" {
+			vOut := tools.ExecuteShellStreaming(ctx, tools.ShellCall{
+				Command: step.VerifyCommand,
+				Dir:     workDir,
+				Shell:   userShell,
+			}, nil)
+			vCode := 0
+			if vOut.ExitCode != nil {
+				vCode = *vOut.ExitCode
+			} else if vOut.IsError {
+				vCode = 1
+			}
+			if vCode != 0 {
+				exitCode = vCode
+				if output != "" && vOut.Content != "" {
+					output += "\nverify: " + vOut.Content
+				} else if vOut.Content != "" {
+					output = "verify: " + vOut.Content
+				}
+			}
+		}
+
+		return planStepDoneMsg{
+			stepIdx:  stepIdx,
+			exitCode: exitCode,
+			output:   output,
+		}
+	}
+}
+
 func (m *Model) startStreamCmd() tea.Cmd {
 	if m.streamCancel != nil {
 		m.streamCancel()
@@ -840,7 +1149,7 @@ func (m *Model) startStreamCmd() tea.Cmd {
 	gen := m.streamGen
 	ctx, cancel := context.WithCancel(context.Background())
 	m.streamCancel = cancel
-	ch := make(chan llm.StreamEvent, 32)
+	ch := make(chan streamPacket, 32)
 	m.streamCh = ch
 
 	// Build messages and tool definitions synchronously on model goroutine.
@@ -859,46 +1168,52 @@ func (m *Model) startStreamCmd() tea.Cmd {
 	if m.fsm.Config != nil {
 		caps = m.fsm.Config.Capabilities
 	}
-	toolDefs := llm.ToolDefinitions(caps, hasHistory, hasSkills)
-	activeModel := m.fsm.ActiveModel
+	toolDefs := m.fsm.ToolRegistry().Definitions(caps, hasHistory, hasSkills)
+	activeModel := m.fsm.EffectiveModel(strings.TrimSpace(m.deps.SystemContext.CurrentBuffer) != "")
 	sessID := m.deps.SessionID
 
 	go func() {
 		defer close(ch)
 		if m.deps.LLMClient == nil || m.deps.ResolvedAuthor == nil {
-			ch <- llm.StreamEvent{Kind: llm.EventError, Err: fmt.Errorf("LLM client not configured")}
+			ch <- streamPacket{ev: llm.StreamEvent{Kind: llm.EventError, Err: fmt.Errorf("LLM client not configured")}}
 			return
 		}
 		ep, apiKey, err := m.deps.ResolvedAuthor(ctx, activeModel)
 		if err != nil {
-			ch <- llm.StreamEvent{Kind: llm.EventError, Err: err}
+			ch <- streamPacket{ev: llm.StreamEvent{Kind: llm.EventError, Err: err}}
 			return
 		}
+		prov, _ := llm.ParseProvider(ep.Provider)
 		err = m.deps.LLMClient.StreamChat(ctx, ep, apiKey, llm.ChatRequest{
 			Messages:  msgs,
 			Tools:     toolDefs,
 			SessionID: sessID,
 		}, func(ev llm.StreamEvent) {
 			select {
-			case ch <- ev:
+			case ch <- streamPacket{ev: ev, model: ep.Model, provider: string(prov)}:
 			case <-ctx.Done():
 			}
 		})
 		if err != nil && ctx.Err() == nil {
-			ch <- llm.StreamEvent{Kind: llm.EventError, Err: err}
+			ch <- streamPacket{ev: llm.StreamEvent{Kind: llm.EventError, Err: err}}
 		}
 	}()
 
 	return waitStreamMsg(gen, ch)
 }
 
-func waitStreamMsg(gen int, ch <-chan llm.StreamEvent) tea.Cmd {
+func waitStreamMsg(gen int, ch <-chan streamPacket) tea.Cmd {
 	return func() tea.Msg {
-		ev, ok := <-ch
+		pkt, ok := <-ch
 		if !ok {
 			return streamWatchClosedMsg{gen: gen}
 		}
-		return streamMsg{gen: gen, ev: ev}
+		return streamMsg{
+			gen:      gen,
+			model:    pkt.model,
+			provider: pkt.provider,
+			ev:       pkt.ev,
+		}
 	}
 }
 
@@ -920,11 +1235,12 @@ func (m *Model) executeToolCmd(tc agent.PendingToolCall) tea.Cmd {
 	m.toolPreviews[tc.ID] = prevCh
 
 	deps := m.deps
+	reg := m.fsm.ToolRegistry()
 	skillReg := m.fsm.Skills
 	workDir := m.fsm.WorkingDir
 
 	go func() {
-		out := executeTUITool(ctx, tc, deps, skillReg, workDir, prevCh)
+		out := executeTUITool(ctx, reg, tc, deps, skillReg, workDir, prevCh)
 		close(prevCh)
 		doneCh <- toolDoneMsg{toolID: tc.ID, outcome: out}
 	}()
@@ -934,84 +1250,37 @@ func (m *Model) executeToolCmd(tc agent.PendingToolCall) tea.Cmd {
 
 func executeTUITool(
 	ctx context.Context,
+	reg *tools.Registry,
 	tc agent.PendingToolCall,
 	deps Deps,
 	skillReg *skills.Registry,
 	workDir string,
 	prevCh chan<- toolPreviewMsg,
 ) tools.Outcome {
-	var args map[string]any
-	_ = json.Unmarshal([]byte(tc.ArgsJSON), &args)
-
-	switch tc.Name {
-	case "read_file":
-		p, _ := args["file_path"].(string)
-		offset := intArg(args, "offset", 0)
-		limit := intArg(args, "limit", 100)
-		out := tools.ReadFile(p, offset, limit, deps.FileTracker)
-		if !out.IsError && deps.SessionStore != nil && deps.SessionID != "" && deps.FileTracker != nil {
-			if raw, err := deps.FileTracker.MarshalJSON(); err == nil {
-				_ = deps.SessionStore.SetMetadata(deps.SessionID, "file_tracker", string(raw))
-			}
-		}
-		return out
-
-	case "edit_file":
-		p, _ := args["file_path"].(string)
-		oldS, _ := args["old_string"].(string)
-		newS, _ := args["new_string"].(string)
-		replaceAll, _ := args["replace_all"].(bool)
-		return tools.EditFile(p, oldS, newS, replaceAll, deps.FileTracker, deps.SnapshotStore)
-
-	case "write_file":
-		p, _ := args["file_path"].(string)
-		content, _ := args["content"].(string)
-		overwrite, _ := args["overwrite"].(bool)
-		return tools.WriteFile(p, content, overwrite, deps.FileTracker, deps.SnapshotStore)
-
-	case "shell_history":
-		q, _ := args["query"].(string)
-		limit := intArg(args, "limit", 10)
-		return tools.SearchHistory(q, limit, deps.HistoryStore)
-
-	case "load_skill":
-		name, _ := args["name"].(string)
-		return tools.LoadSkill(ctx, name, skillReg, workDir)
-
-	case "execute_shell_command":
-		cmdStr, _ := args["command"].(string)
-		dir, _ := args["dir"].(string)
-		sh, _ := args["shell"].(string)
-		if sh == "" {
-			sh = deps.UserShell
-		}
-		timeout := intArg(args, "timeout", 30)
-		return tools.ExecuteShellStreaming(ctx, tools.ShellCall{
-			Command:     cmdStr,
-			Dir:         dir,
-			Shell:       sh,
-			TimeoutSecs: timeout,
-		}, func(lines []string) {
+	if reg == nil {
+		reg = tools.NewDefaultRegistry()
+	}
+	env := tools.ExecEnv{
+		WorkDir:   workDir,
+		UserShell: deps.UserShell,
+		Tracker:   deps.FileTracker,
+		Snapshots: deps.SnapshotStore,
+		History:   deps.HistoryStore,
+		Skills:    skillReg,
+		OnPreview: func(lines []string) {
 			select {
 			case prevCh <- toolPreviewMsg{toolID: tc.ID, lines: lines}:
 			default:
 			}
-		})
-
-	default:
-		return tools.Outcome{Content: fmt.Sprintf("Unknown tool: %s", tc.Name), IsError: true}
+		},
 	}
-}
-
-func intArg(m map[string]any, key string, def int) int {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return def
+	out := reg.Execute(ctx, tc.Name, tc.ArgsJSON, env)
+	if tc.Name == "read_file" && !out.IsError && deps.SessionStore != nil && deps.SessionID != "" && deps.FileTracker != nil {
+		if raw, err := deps.FileTracker.MarshalJSON(); err == nil {
+			_ = deps.SessionStore.SetMetadata(deps.SessionID, "file_tracker", string(raw))
+		}
 	}
-	if f, ok := v.(float64); ok {
-		return int(f)
-	}
-	return def
+	return out
 }
 
 func waitToolPreview(ch <-chan toolPreviewMsg) tea.Cmd {
@@ -1120,6 +1389,10 @@ func (m *Model) View() tea.View {
 		}
 	case agent.StateModelPicker:
 		sections = append(sections, renderModelPicker(m, m.width))
+	case agent.StateReviewPlan:
+		if m.fsm.ActivePlan != nil {
+			sections = append(sections, renderPlanReview(m.fsm.ActivePlan, m.fsm.PlanCursor, m.width))
+		}
 	default:
 		sections = append(sections, m.renderInputBox())
 	}

@@ -112,10 +112,30 @@ type ModelEntry struct {
 	Name        string            `toml:"name"`
 	Description string            `toml:"description"`
 	Model       string            `toml:"model"`
+	Provider    string            `toml:"provider"`
+	Tier        string            `toml:"tier"`
 	BaseURL     string            `toml:"base_url"`
 	APIKey      *SecretSource     `toml:"api_key"`
 	Headers     map[string]string `toml:"headers"`
 	Body        map[string]any    `toml:"body"`
+}
+
+// RoutingConfig configures opt-in fast/strong model tier routing.
+type RoutingConfig struct {
+	Enabled     bool   `toml:"enabled"`
+	FastModel   string `toml:"fast_model"`
+	StrongModel string `toml:"strong_model"`
+}
+
+// MCPServerConfig describes an external MCP server entry in [[mcp_servers]].
+type MCPServerConfig struct {
+	Name      string            `toml:"name"`
+	Transport string            `toml:"transport"`
+	Command   string            `toml:"command"`
+	Args      []string          `toml:"args"`
+	Env       map[string]string `toml:"env"`
+	URL       string            `toml:"url"`
+	Headers   map[string]string `toml:"headers"`
 }
 
 // Capabilities controls which client-side tools are offered to the LLM.
@@ -176,6 +196,8 @@ type Config struct {
 	BaseURL         string            `toml:"base_url"`
 	APIKey          SecretSource      `toml:"api_key"`
 	Model           string            `toml:"model"`
+	Provider        string            `toml:"provider"`
+	Tier            string            `toml:"tier"`
 	Headers         map[string]string `toml:"headers"`
 	Body            map[string]any    `toml:"body"`
 	SessionContinue string            `toml:"session_continue"`
@@ -183,17 +205,21 @@ type Config struct {
 	HistoryFile     string            `toml:"history_file"`
 	Capabilities    Capabilities      `toml:"capabilities"`
 	Opening         Opening           `toml:"opening"`
+	Routing         RoutingConfig     `toml:"routing"`
 	Models          []ModelEntry      `toml:"models"`
+	MCPServers      []MCPServerConfig `toml:"mcp_servers"`
 }
 
 // ResolvedEndpoint contains the effective endpoint settings for a chat request.
 type ResolvedEndpoint struct {
-	Alias   string
-	Model   string
-	BaseURL string
-	APIKey  SecretSource
-	Headers map[string]string
-	Body    map[string]any
+	Alias    string
+	Model    string
+	Provider string
+	Tier     string
+	BaseURL  string
+	APIKey   SecretSource
+	Headers  map[string]string
+	Body     map[string]any
 }
 
 // Load reads configuration from path (if it exists) and applies ASKSH_* environment overrides.
@@ -307,11 +333,13 @@ func (c *Config) ResolveModel(aliasOrID string) ResolvedEndpoint {
 	}
 
 	res := ResolvedEndpoint{
-		Model:   target,
-		BaseURL: strings.TrimSpace(c.BaseURL),
-		APIKey:  c.APIKey,
-		Headers: maps.Clone(c.Headers),
-		Body:    maps.Clone(c.Body),
+		Model:    target,
+		Provider: strings.TrimSpace(c.Provider),
+		Tier:     strings.TrimSpace(c.Tier),
+		BaseURL:  strings.TrimSpace(c.BaseURL),
+		APIKey:   c.APIKey,
+		Headers:  maps.Clone(c.Headers),
+		Body:     maps.Clone(c.Body),
 	}
 
 	var matched *ModelEntry
@@ -338,6 +366,12 @@ func (c *Config) ResolveModel(aliasOrID string) ResolvedEndpoint {
 	}
 	if matched.Model != "" {
 		res.Model = matched.Model
+	}
+	if matched.Provider != "" {
+		res.Provider = strings.TrimSpace(matched.Provider)
+	}
+	if matched.Tier != "" {
+		res.Tier = strings.TrimSpace(matched.Tier)
 	}
 	if matched.BaseURL != "" {
 		res.BaseURL = strings.TrimSpace(matched.BaseURL)

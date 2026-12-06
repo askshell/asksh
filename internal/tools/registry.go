@@ -120,13 +120,12 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return t, ok
 }
 
-// Definitions returns suggest_command followed by enabled registered tool schemas in stable order.
+// Definitions returns suggest_command and propose_plan followed by enabled registered tool schemas in stable order.
 func (r *Registry) Definitions(caps config.Capabilities, hasHistory, hasSkills bool) []llm.ToolDefinition {
-	defs := make([]llm.ToolDefinition, 0, 1)
+	defs := make([]llm.ToolDefinition, 0, 2)
 	for _, d := range llm.ToolDefinitions(config.Capabilities{}, false, false) {
-		if d.Function.Name == "suggest_command" {
+		if d.Function.Name == "suggest_command" || d.Function.Name == "propose_plan" {
 			defs = append(defs, d)
-			break
 		}
 	}
 	if r == nil {
@@ -136,7 +135,7 @@ func (r *Registry) Definitions(caps config.Capabilities, hasHistory, hasSkills b
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, name := range r.order {
-		if name == "suggest_command" {
+		if name == "suggest_command" || name == "propose_plan" {
 			continue
 		}
 		t := r.byName[name]

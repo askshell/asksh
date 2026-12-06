@@ -149,6 +149,7 @@ type SystemContext struct {
 	RecentCommands string
 	LastFailure    string
 	AmbientContext string
+	Memory         string
 	CurrentBuffer  string
 	Skills         []skills.SkillSummary
 	SkillsOverflow []string
@@ -189,6 +190,13 @@ func BuildSystemPrompt(ctx SystemContext) string {
 	}
 	if ctx.AmbientContext != "" {
 		fmt.Fprintf(&b, "\nAmbient context:\n%s\n", strings.TrimRight(ctx.AmbientContext, "\r\n"))
+	}
+	if trimmedMem := strings.TrimSpace(ctx.Memory); trimmedMem != "" {
+		if strings.HasPrefix(trimmedMem, "Procedural memory:") {
+			fmt.Fprintf(&b, "\n%s\n", strings.TrimRight(ctx.Memory, "\r\n"))
+		} else {
+			fmt.Fprintf(&b, "\nProcedural memory:\n%s\n", strings.TrimRight(ctx.Memory, "\r\n"))
+		}
 	}
 	if ctx.CurrentBuffer != "" {
 		b.WriteString("\nMid-buffer mode:\n")
@@ -248,6 +256,57 @@ func ToolDefinitions(caps config.Capabilities, hasHistory, hasSkills bool) []Too
 						},
 					},
 					"required": []string{"command", "danger", "confidence"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: FunctionSchema{
+				Name:        "propose_plan",
+				Description: "Propose an interactive multi-step executable shell plan for the user to review and run step by step.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"goal": map[string]any{
+							"type":        "string",
+							"description": "Concise summary of the goal achieved by this plan.",
+						},
+						"steps": map[string]any{
+							"type":        "array",
+							"description": "Ordered list of shell steps in the plan.",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"id": map[string]any{
+										"type":        "string",
+										"description": "Short step identifier (e.g. step-1).",
+									},
+									"title": map[string]any{
+										"type":        "string",
+										"description": "Short step title.",
+									},
+									"command": map[string]any{
+										"type":        "string",
+										"description": "Shell command to execute for this step.",
+									},
+									"description": map[string]any{
+										"type":        "string",
+										"description": "Brief explanation of what this step does.",
+									},
+									"verify_command": map[string]any{
+										"type":        "string",
+										"description": "Optional verification command run after this step.",
+									},
+									"rollback_command": map[string]any{
+										"type":        "string",
+										"description": "Optional rollback command if this step fails.",
+									},
+								},
+								"required": []string{"command"},
+							},
+						},
+					},
+					"required": []string{"goal", "steps"},
 				},
 			},
 		},

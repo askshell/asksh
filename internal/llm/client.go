@@ -64,7 +64,7 @@ func IsOpenCodeHost(host string) bool {
 	return h == "opencode.ai" || strings.HasSuffix(h, ".opencode.ai")
 }
 
-// StreamChat posts a streaming Chat Completions request and emits incremental events.
+// StreamChat posts a streaming request to the configured provider and emits incremental events.
 func (c *Client) StreamChat(
 	ctx context.Context,
 	ep config.ResolvedEndpoint,
@@ -72,6 +72,20 @@ func (c *Client) StreamChat(
 	req ChatRequest,
 	emit func(StreamEvent),
 ) error {
+	if emit == nil {
+		emit = func(StreamEvent) {}
+	}
+	provider, err := ParseProvider(ep.Provider)
+	if err != nil {
+		return err
+	}
+	switch provider {
+	case ProviderAnthropic:
+		return StreamAnthropic(ctx, c.http, ep, apiKey, req, emit)
+	case ProviderGemini:
+		return StreamGemini(ctx, c.http, ep, apiKey, req, emit)
+	}
+
 	endpoint, err := ChatCompletionsURL(ep.BaseURL)
 	if err != nil {
 		return err
@@ -80,13 +94,16 @@ func (c *Client) StreamChat(
 		return errors.New("model is not configured")
 	}
 
-	payload := make(map[string]any, len(ep.Body)+4)
+	payload := make(map[string]any, len(ep.Body)+5)
 	for k, v := range ep.Body {
 		payload[k] = v
 	}
 	payload["model"] = ep.Model
 	payload["messages"] = req.Messages
 	payload["stream"] = true
+	if _, ok := payload["stream_options"]; !ok {
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	}
 	if len(req.Tools) > 0 {
 		payload["tools"] = req.Tools
 	}
@@ -139,7 +156,7 @@ func (c *Client) StreamChat(
 		return fmt.Errorf("LLM API error (%d): %s", resp.StatusCode, msg)
 	}
 
-	return parseSSEStream(ctx, resp.Body, emit)
+	return parseSSEStream(ctx, resp.Body, ep.Model, emit)
 }
 
 func suffixIfNonEmpty(s string) string {
@@ -165,6 +182,14 @@ func extractAPIError(body []byte) string {
 	return parsed.Message
 }
 
+type sseUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
 type sseChunk struct {
 	Choices []struct {
 		Delta struct {
@@ -181,17 +206,20 @@ type sseChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *sseUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
-func parseSSEStream(ctx context.Context, r io.Reader, emit func(StreamEvent)) error {
+func parseSSEStream(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	accum := make(map[int]*ToolCall)
 	var dataLines []string
+	var usage Usage
+	var hasUsage bool
 
 	flushEvent := func() (done bool, err error) {
 		if len(dataLines) == 0 {
@@ -213,6 +241,15 @@ func parseSSEStream(ctx context.Context, r io.Reader, emit func(StreamEvent)) er
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
 			return false, errors.New(chunk.Error.Message)
+		}
+
+		if chunk.Usage != nil {
+			usage.PromptTokens = chunk.Usage.PromptTokens
+			usage.CompletionTokens = chunk.Usage.CompletionTokens
+			if chunk.Usage.PromptTokensDetails != nil {
+				usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
+			hasUsage = true
 		}
 
 		for _, ch := range chunk.Choices {
@@ -299,6 +336,14 @@ func parseSSEStream(ctx context.Context, r io.Reader, emit func(StreamEvent)) er
 		emit(StreamEvent{
 			Kind:      EventToolCallsReady,
 			ToolCalls: calls,
+		})
+	}
+
+	if hasUsage {
+		usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
+		emit(StreamEvent{
+			Kind:  EventUsage,
+			Usage: &usage,
 		})
 	}
 

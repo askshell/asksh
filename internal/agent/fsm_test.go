@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"github.com/rselbach/asksh/internal/config"
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/skills"
 	"github.com/rselbach/asksh/internal/tools"
 	"github.com/stretchr/testify/require"
@@ -627,4 +629,195 @@ func mustJSONArgs(t *testing.T, sc SuggestedCommand) string {
 	raw, err := json.Marshal(sc)
 	r.NoError(err)
 	return string(raw)
+}
+
+func TestProposePlanAndStateReviewPlanLifecycle(t *testing.T) {
+	r := require.New(t)
+	fsm := NewFSM(&config.Config{Model: "troy-model"}, nil, nil, t.TempDir(), "", "", nil, 0)
+
+	fsm.SubmitPrompt("build blanket fort")
+	effs := fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_plan",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name: "propose_plan",
+			Arguments: `{
+				"goal":"Prepare Study Room F",
+				"steps":[
+					{"id":"s1","title":"Check status","command":"git status"},
+					{"id":"s2","title":"Remove temp","command":"rm -rf ./tmp_fort"},
+					{"id":"s3","title":"Verify clean","command":"ls -la"}
+				]
+			}`,
+		},
+	}})
+
+	// Synthetic tool_result recorded for OpenAI pairing.
+	var hasToolResult bool
+	for _, e := range effs {
+		if e.Kind == EffectPersistEvent && e.Event.Kind == EventToolResult && e.Event.ToolID == "call_plan" {
+			hasToolResult = true
+		}
+	}
+	r.True(hasToolResult)
+	msgs := EventsToLLMMessages(fsm.Events, DefaultContextMaxChars)
+	r.Len(msgs, 3)
+	r.Equal("tool", msgs[2].Role)
+	r.Equal("call_plan", msgs[2].ToolCallID)
+
+	fsm.OnStreamDone()
+	r.Equal(StateReviewPlan, fsm.State)
+	r.NotNil(fsm.ActivePlan)
+	r.Equal(0, fsm.PlanCursor)
+	r.Equal(permissions.RiskHigh, fsm.ActivePlan.MaxRisk())
+
+	// Move down to step 2 and skip it.
+	fsm.MovePlanCursor(1)
+	r.Equal(1, fsm.PlanCursor)
+	r.True(fsm.TogglePlanSkip())
+	r.Equal(plan.StatusSkipped, fsm.ActivePlan.Steps[1].Status)
+
+	// Move back to step 1 and execute it.
+	fsm.MovePlanCursor(-1)
+	r.Equal(0, fsm.PlanCursor)
+	stepEffs := fsm.ExecutePlanStep()
+	r.Equal(StateRunningTools, fsm.State)
+	execEff, ok := hasEffect(stepEffs, EffectExecutePlanStep)
+	r.True(ok)
+	r.Equal(0, execEff.PlanStepIdx)
+	r.Equal("git status", execEff.PlanStep.Command)
+
+	// Step 1 finishes; cursor advances to step 3 (skipping skipped step 2).
+	fsm.OnPlanStepCompleted(0, 0, "clean")
+	r.Equal(StateReviewPlan, fsm.State)
+	r.Equal(2, fsm.PlanCursor)
+
+	// Execute step 3 and complete plan.
+	stepEffs = fsm.ExecutePlanStep()
+	execEff, ok = hasEffect(stepEffs, EffectExecutePlanStep)
+	r.True(ok)
+	r.Equal(2, execEff.PlanStepIdx)
+	fsm.OnPlanStepCompleted(2, 0, "ok")
+	r.Equal(StateIdle, fsm.State)
+	r.Nil(fsm.ActivePlan)
+
+	// Invalid plan JSON records error tool_result and stays Idle.
+	fsm.SubmitPrompt("bad plan")
+	fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_bad_plan",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"goal":"empty","steps":[]}`,
+		},
+	}})
+	fsm.OnStreamDone()
+	r.Equal(StateIdle, fsm.State)
+	r.Nil(fsm.ActivePlan)
+
+	// Cancel during StateReviewPlan returns to StateIdle cleanly.
+	fsm.SubmitPrompt("another plan")
+	fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:   "call_plan2",
+		Type: "function",
+		Function: llm.ToolCallFunction{
+			Name:      "propose_plan",
+			Arguments: `{"goal":"quick","steps":[{"command":"echo hi"}]}`,
+		},
+	}})
+	fsm.OnStreamDone()
+	r.Equal(StateReviewPlan, fsm.State)
+	fsm.Cancel()
+	r.Equal(StateIdle, fsm.State)
+	r.Nil(fsm.ActivePlan)
+}
+
+func TestRoutingAndWave3SlashCommands(t *testing.T) {
+	r := require.New(t)
+	cfg := &config.Config{
+		Model: "default-model",
+		Routing: config.RoutingConfig{
+			Enabled:     true,
+			FastModel:   "fast-haiku",
+			StrongModel: "strong-sonnet",
+		},
+	}
+	fsm := NewFSM(cfg, nil, nil, t.TempDir(), "", "", nil, 0)
+
+	// Simple prompt routes to fast model.
+	fsm.SubmitPrompt("list files")
+	r.Equal("fast-haiku", fsm.EffectiveModel(false))
+
+	// After tool call in same turn, escalates to strong model.
+	fsm.OnToolCallsReady([]llm.ToolCall{{
+		ID:       "c1",
+		Type:     "function",
+		Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"a.txt"}`},
+	}})
+	fsm.OnStreamDone()
+	r.Equal("strong-sonnet", fsm.EffectiveModel(false))
+
+	// Explicit /model overrides routing.
+	fsm.State = StateIdle
+	fsm.SubmitPrompt("/model dean-custom")
+	r.True(fsm.ModelOverridden)
+	fsm.SubmitPrompt("list files")
+	r.Equal("dean-custom", fsm.EffectiveModel(false))
+	fsm.Cancel()
+
+	// /save-runbook validation & effect.
+	r.Nil(fsm.SubmitPrompt("/save-runbook"))
+	effs := fsm.SubmitPrompt("/save-runbook greendale-deploy")
+	saveRb, ok := hasEffect(effs, EffectSaveRunbook)
+	r.True(ok)
+	r.Equal("greendale-deploy", saveRb.Args)
+
+	// /remember validation & effect.
+	r.Nil(fsm.SubmitPrompt("/remember missing_equals"))
+	effs = fsm.SubmitPrompt("/remember pkg_mgr=uv")
+	remEff, ok := hasEffect(effs, EffectRemember)
+	r.True(ok)
+	r.Equal("pkg_mgr=uv", remEff.Args)
+
+	// /cost effect.
+	effs = fsm.SubmitPrompt("/cost")
+	_, ok = hasEffect(effs, EffectCost)
+	r.True(ok)
+}
+
+type stubCustomTool struct{}
+
+func (s stubCustomTool) Name() string               { return "greendale_bell" }
+func (s stubCustomTool) Schema() llm.ToolDefinition { return llm.ToolDefinition{} }
+func (s stubCustomTool) ReadOnly() bool             { return true }
+func (s stubCustomTool) Enabled(_ config.Capabilities, _, _ bool) bool {
+	return true
+}
+func (s stubCustomTool) Permission(_, _ string) (permissions.Request, permissions.Rule, string) {
+	return permissions.Request{Kind: permissions.ToolMCP, MCPServer: "bell", MCPTool: "ring"},
+		permissions.Rule{Tool: "MCP", Scope: "bell/ring", HasScope: true},
+		"ring the Greendale bell"
+}
+func (s stubCustomTool) Execute(_ context.Context, _ string, _ tools.ExecEnv) tools.Outcome {
+	return tools.Outcome{Content: "ding"}
+}
+
+func TestFSMDelegatesPermissionAndReadOnlyToRegistry(t *testing.T) {
+	r := require.New(t)
+	reg := tools.NewDefaultRegistry()
+	reg.Register(stubCustomTool{})
+
+	fsm := NewFSM(&config.Config{}, nil, nil, t.TempDir(), "", "", nil, 0)
+	fsm.Tools = reg
+
+	pending := fsm.buildPendingToolCall(llm.ToolCall{
+		ID:       "c_bell",
+		Type:     "function",
+		Function: llm.ToolCallFunction{Name: "greendale_bell", Arguments: `{}`},
+	})
+	r.True(pending.ReadOnly)
+	r.Equal(permissions.ToolMCP, pending.PermReq.Kind)
+	r.Equal("bell", pending.PermReq.MCPServer)
+	r.Equal("ring", pending.PermReq.MCPTool)
+	r.Equal("ring the Greendale bell", pending.Summary)
 }

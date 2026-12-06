@@ -54,6 +54,32 @@ func GlobalSkillsDir() string {
 	return filepath.Join(ConfigDir(), "skills")
 }
 
+// GlobalRunbooksDir returns the path to the global runbooks directory.
+func GlobalRunbooksDir() string {
+	return filepath.Join(ConfigDir(), "runbooks")
+}
+
+// GlobalMemoryFile returns the path to the global procedural memory TOML file.
+func GlobalMemoryFile() string {
+	return filepath.Join(ConfigDir(), "memory.toml")
+}
+
+// ProjectRunbooksDir returns <root>/.asksh/runbooks, or empty string if root is empty.
+func ProjectRunbooksDir(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	return filepath.Join(root, ".asksh", "runbooks")
+}
+
+// ProjectMemoryFile returns <root>/.asksh/memory.toml, or empty string if root is empty.
+func ProjectMemoryFile(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	return filepath.Join(root, ".asksh", "memory.toml")
+}
+
 // SessionsDBPath returns the path to the SQLite sessions database.
 func SessionsDBPath() string {
 	return filepath.Join(DataDir(), "sessions.db")

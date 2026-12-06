@@ -9,6 +9,7 @@ import (
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/tools"
 )
 
@@ -211,6 +212,12 @@ func renderAgentEvents(
 
 		if sc, ok := ev.AsSuggestedCommand(); ok {
 			parts = append(parts, renderSuggestedCommand(sc))
+			i++
+			continue
+		}
+
+		if p, ok := ev.AsProposedPlan(); ok {
+			parts = append(parts, indentLines(p.FormatSummary(), "  "))
 			i++
 			continue
 		}
@@ -589,6 +596,96 @@ func renderModelPicker(m *Model, width int) string {
 	}
 	b.WriteString(dimStyle.Render("[↑/↓] Move  [Enter] Select  [Esc] Cancel"))
 	return promptPanelStyle.Width(max(30, width-2)).Render(b.String())
+}
+
+func renderPlanReview(p *plan.Plan, cursor, width int) string {
+	var b strings.Builder
+	title := "Proposed Plan"
+	if goal := strings.TrimSpace(p.Goal); goal != "" {
+		title = "Plan: " + goal
+	}
+	b.WriteString(cyanStyle.Bold(true).Render(title) + " " + renderPlanRiskBadge(p.MaxRisk()) + "\n")
+
+	for i, step := range p.Steps {
+		prefix := "  "
+		if i == cursor {
+			prefix = cyanStyle.Bold(true).Render("› ")
+		}
+
+		label := strings.TrimSpace(step.Title)
+		if label == "" {
+			label = step.ID
+		}
+		if label == "" {
+			label = fmt.Sprintf("step-%d", i+1)
+		}
+
+		statusStr := renderPlanStepStatus(step.Status)
+		badge := renderPlanRiskBadge(step.Preflight.Level)
+		line := fmt.Sprintf("%s%d. %s %s %s: %s", prefix, i+1, statusStr, badge, label, step.Command)
+		switch step.Status {
+		case plan.StatusSkipped:
+			line += dimStyle.Render(" (skipped)")
+		case plan.StatusFailed:
+			if step.ExitCode != nil {
+				line += redStyle.Render(fmt.Sprintf(" (exit %d)", *step.ExitCode))
+			}
+		}
+		b.WriteString(line + "\n")
+
+		if i == cursor {
+			if step.Description != "" {
+				b.WriteString("     " + dimStyle.Render(step.Description) + "\n")
+			}
+			if step.VerifyCommand != "" {
+				b.WriteString("     " + dimStyle.Render("verify: "+step.VerifyCommand) + "\n")
+			}
+			if step.RollbackCommand != "" {
+				b.WriteString("     " + dimStyle.Render("rollback: "+step.RollbackCommand) + "\n")
+			}
+			if step.Output != "" {
+				b.WriteString("     " + dimStyle.Render("output: "+singleLinePreview(step.Output, max(20, width-16))) + "\n")
+			}
+		}
+	}
+
+	b.WriteString(dimStyle.Render("[↑/↓] Select  [Space] Toggle skip  [Enter] Execute step  [Esc] Cancel"))
+	return promptPanelStyle.Width(max(30, width-2)).Render(b.String())
+}
+
+func renderPlanRiskBadge(level permissions.RiskLevel) string {
+	switch level {
+	case permissions.RiskHigh:
+		return boldRedStyle.Render("[high]")
+	case permissions.RiskMedium:
+		return boldYellowStyle.Render("[medium]")
+	default:
+		return greenStyle.Render("[low]")
+	}
+}
+
+func renderPlanStepStatus(status plan.StepStatus) string {
+	switch status {
+	case plan.StatusRunning:
+		return boldYellowStyle.Render("▶")
+	case plan.StatusDone:
+		return greenStyle.Render("✓")
+	case plan.StatusFailed:
+		return redStyle.Render("✗")
+	case plan.StatusSkipped:
+		return dimStyle.Render("-")
+	default:
+		return dimStyle.Render("○")
+	}
+}
+
+func singleLinePreview(s string, maxRunes int) string {
+	line := strings.ReplaceAll(strings.TrimSpace(s), "\n", " | ")
+	runes := []rune(line)
+	if len(runes) <= maxRunes {
+		return line
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 // UpdateNotice holds version details shown in the inline update notice.

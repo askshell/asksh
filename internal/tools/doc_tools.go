@@ -71,8 +71,9 @@ func (t commandHelpTool) Permission(argsJSON, _ string) (permissions.Request, pe
 	_ = decodeArgs(argsJSON, &args)
 	cmd := strings.Join(strings.Fields(args.Command), " ")
 	return permissions.Request{
-			Kind:    ToolCommandHelp,
-			Command: cmd,
+			Kind:            ToolCommandHelp,
+			CommandHelpName: cmd,
+			Command:         cmd,
 		},
 		permissions.Rule{
 			Tool:     string(ToolCommandHelp),

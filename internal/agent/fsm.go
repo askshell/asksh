@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/rselbach/asksh/internal/config"
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/plan"
 	"github.com/rselbach/asksh/internal/skills"
 	"github.com/rselbach/asksh/internal/tools"
 )
@@ -24,6 +24,7 @@ const (
 	StateAwaitingPermission
 	StateRunningTools
 	StateModelPicker
+	StateReviewPlan
 	StateError
 )
 
@@ -83,43 +84,53 @@ const (
 	EffectForkSession
 	EffectExportSession
 	EffectFix
+	EffectSaveRunbook
+	EffectRemember
+	EffectCost
+	EffectExecutePlanStep
 )
 
 // Effect is a data-only side-effect command returned by FSM transitions for the driver to execute.
 type Effect struct {
-	Kind       EffectKind
-	Event      ConversationEvent
-	Tool       PendingToolCall
-	PermFile   string
-	PermRule   permissions.Rule
-	Model      string
-	TimeoutID  uint64
-	ExitAction ExitAction
-	ExitCmd    string
-	TargetPath string
-	SessionID  string
-	Format     string
-	Args       string
+	Kind        EffectKind
+	Event       ConversationEvent
+	Tool        PendingToolCall
+	PermFile    string
+	PermRule    permissions.Rule
+	Model       string
+	TimeoutID   uint64
+	ExitAction  ExitAction
+	ExitCmd     string
+	TargetPath  string
+	SessionID   string
+	Format      string
+	Args        string
+	PlanStepIdx int
+	PlanStep    plan.Step
 }
 
 // FSM is the pure state machine controlling conversation turns, tool approvals, and commands.
 type FSM struct {
-	State          State
-	Events         []ConversationEvent
-	ViewStart      int
-	StreamingText  string
-	ActiveModel    string
-	LastError      string
-	DangerTimeout  uint64
-	nextTimeoutID  uint64
-	Queue          []PendingToolCall
-	CurrentToolIdx int
-	InFlight       map[string]bool
+	State           State
+	Events          []ConversationEvent
+	ViewStart       int
+	StreamingText   string
+	ActiveModel     string
+	ModelOverridden bool
+	LastError       string
+	DangerTimeout   uint64
+	nextTimeoutID   uint64
+	Queue           []PendingToolCall
+	CurrentToolIdx  int
+	InFlight        map[string]bool
+	ActivePlan      *plan.Plan
+	PlanCursor      int
 
 	// Dependencies injected for pure decision checks (read-only during Handle).
 	Config             *config.Config
 	Permissions        *permissions.Resolver
 	Skills             *skills.Registry
+	Tools              *tools.Registry
 	WorkingDir         string
 	VCSRoot            string
 	SessionFileAllowed map[string]bool
@@ -161,6 +172,7 @@ func NewFSM(
 		Config:             cfg,
 		Permissions:        perms,
 		Skills:             reg,
+		Tools:              tools.NewDefaultRegistry(),
 		WorkingDir:         workingDir,
 		VCSRoot:            vcsRoot,
 		SessionFileAllowed: make(map[string]bool),
@@ -168,6 +180,46 @@ func NewFSM(
 		ProjectPermPath:    projectPermPath,
 		GlobalPermPath:     globalPermPath,
 	}
+}
+
+// ToolRegistry returns the FSM's tool registry, defaulting to a new default registry if nil.
+func (f *FSM) ToolRegistry() *tools.Registry {
+	if f != nil && f.Tools != nil {
+		return f.Tools
+	}
+	return tools.NewDefaultRegistry()
+}
+
+// EffectiveModel returns the model ID or alias for the next stream turn,
+// applying opt-in routing when enabled unless overridden via --model or /model.
+func (f *FSM) EffectiveModel(hasBuffer bool) string {
+	if f == nil {
+		return ""
+	}
+	if f.ModelOverridden || f.Config == nil || !f.Config.Routing.Enabled {
+		return f.ActiveModel
+	}
+	prompt, hasPriorTools := latestTurnRoutingInput(f.Events, f.ViewStart)
+	return llm.SelectModel(prompt, hasPriorTools, hasBuffer, llm.RoutingOptions{
+		Enabled:     f.Config.Routing.Enabled,
+		FastModel:   f.Config.Routing.FastModel,
+		StrongModel: f.Config.Routing.StrongModel,
+	}, f.ActiveModel)
+}
+
+func latestTurnRoutingInput(events []ConversationEvent, viewStart int) (string, bool) {
+	start := min(max(viewStart, 0), len(events))
+	hasPriorTools := false
+	for i := len(events) - 1; i >= start; i-- {
+		ev := events[i]
+		switch ev.Kind {
+		case EventToolCall, EventToolResult:
+			hasPriorTools = true
+		case EventUserMessage, EventSkillInvocation:
+			return ev.Content, hasPriorTools
+		}
+	}
+	return "", hasPriorTools
 }
 
 // LatestSuggestedCommand returns the most recent visible suggested command, if any.
@@ -237,6 +289,9 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 			"- `/resume [id]` — resume a previous session",
 			"- `/fork` — fork the current session into a new session",
 			"- `/export [md|sh]` — export session as Markdown or shell script",
+			"- `/save-runbook <name>` — save session commands as a reusable runbook",
+			"- `/remember <key>=<value>` — save a procedural memory entry",
+			"- `/cost` — show token usage and estimated cost",
 			"",
 			"**Keybindings**",
 			"- `Enter` — send prompt, or run suggested command when input is empty",
@@ -265,6 +320,8 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		f.Queue = nil
 		f.CurrentToolIdx = 0
 		f.InFlight = make(map[string]bool)
+		f.ActivePlan = nil
+		f.PlanCursor = 0
 		f.SessionFileAllowed = make(map[string]bool)
 		f.State = StateIdle
 		return []Effect{{Kind: EffectArchiveSession}}
@@ -272,6 +329,7 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 	case "model":
 		if args != "" {
 			f.ActiveModel = args
+			f.ModelOverridden = true
 			f.Events = append(f.Events, ConversationEvent{
 				Kind:    EventOutOfBand,
 				Content: fmt.Sprintf("Model set to `%s`.", args),
@@ -332,6 +390,36 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 		f.State = StateIdle
 		return []Effect{{Kind: EffectFix, Args: args}}
 
+	case "save-runbook":
+		name := strings.TrimSpace(args)
+		if name == "" {
+			f.Events = append(f.Events, ConversationEvent{
+				Kind:    EventOutOfBand,
+				Content: "Usage: `/save-runbook <name>`.",
+			})
+			f.State = StateIdle
+			return nil
+		}
+		f.State = StateIdle
+		return []Effect{{Kind: EffectSaveRunbook, Args: name}}
+
+	case "remember":
+		key, _, ok := strings.Cut(args, "=")
+		if !ok || strings.TrimSpace(key) == "" {
+			f.Events = append(f.Events, ConversationEvent{
+				Kind:    EventOutOfBand,
+				Content: "Usage: `/remember <key>=<value>`.",
+			})
+			f.State = StateIdle
+			return nil
+		}
+		f.State = StateIdle
+		return []Effect{{Kind: EffectRemember, Args: args}}
+
+	case "cost":
+		f.State = StateIdle
+		return []Effect{{Kind: EffectCost}}
+
 	default:
 		if f.Skills != nil {
 			if skill, ok := f.Skills.Get(cmd); ok {
@@ -375,12 +463,90 @@ func (f *FSM) SelectModel(aliasOrModel string) []Effect {
 		return nil
 	}
 	f.ActiveModel = aliasOrModel
+	f.ModelOverridden = true
 	f.State = StateIdle
 	f.Events = append(f.Events, ConversationEvent{
 		Kind:    EventOutOfBand,
 		Content: fmt.Sprintf("Switched model to `%s`.", aliasOrModel),
 	})
 	return []Effect{{Kind: EffectSaveModel, Model: aliasOrModel}}
+}
+
+// MovePlanCursor moves the selected step cursor in StateReviewPlan by delta.
+func (f *FSM) MovePlanCursor(delta int) {
+	if f.State != StateReviewPlan || f.ActivePlan == nil || len(f.ActivePlan.Steps) == 0 {
+		return
+	}
+	next := min(max(f.PlanCursor+delta, 0), len(f.ActivePlan.Steps)-1)
+	f.PlanCursor = next
+	f.ActivePlan.CurrentIdx = next
+}
+
+// TogglePlanSkip toggles the currently selected plan step between pending and skipped.
+func (f *FSM) TogglePlanSkip() bool {
+	if f.State != StateReviewPlan || f.ActivePlan == nil {
+		return false
+	}
+	return f.ActivePlan.ToggleSkip(f.PlanCursor)
+}
+
+// ExecutePlanStep starts execution of the selected pending plan step (or next pending step).
+func (f *FSM) ExecutePlanStep() []Effect {
+	if f.State != StateReviewPlan || f.ActivePlan == nil || len(f.ActivePlan.Steps) == 0 {
+		return nil
+	}
+	idx := f.PlanCursor
+	if idx < 0 || idx >= len(f.ActivePlan.Steps) {
+		idx = 0
+	}
+	if f.ActivePlan.Steps[idx].Status != plan.StatusPending {
+		next := f.ActivePlan.NextPending()
+		if next == -1 {
+			if f.ActivePlan.AllResolved() {
+				return f.finishPlan()
+			}
+			return nil
+		}
+		idx = next
+	}
+	f.PlanCursor = idx
+	f.ActivePlan.MarkRunning(idx)
+	f.State = StateRunningTools
+	return []Effect{{
+		Kind:        EffectExecutePlanStep,
+		PlanStepIdx: idx,
+		PlanStep:    f.ActivePlan.Steps[idx],
+	}}
+}
+
+// OnPlanStepCompleted records the result of an executed plan step and advances or completes the plan.
+func (f *FSM) OnPlanStepCompleted(idx, exitCode int, output string) []Effect {
+	if f.ActivePlan == nil || idx < 0 || idx >= len(f.ActivePlan.Steps) {
+		return nil
+	}
+	f.ActivePlan.MarkCompleted(idx, exitCode, output)
+	if f.ActivePlan.AllResolved() {
+		return f.finishPlan()
+	}
+	if next := f.ActivePlan.NextPending(); next >= 0 {
+		f.PlanCursor = next
+		f.ActivePlan.CurrentIdx = next
+	}
+	f.State = StateReviewPlan
+	return nil
+}
+
+func (f *FSM) finishPlan() []Effect {
+	if f.ActivePlan != nil {
+		f.Events = append(f.Events, ConversationEvent{
+			Kind:    EventOutOfBand,
+			Content: f.ActivePlan.FormatSummary(),
+		})
+	}
+	f.ActivePlan = nil
+	f.PlanCursor = 0
+	f.State = StateIdle
+	return nil
 }
 
 // ExecuteSuggested handles pressing Enter when the input is blank and a command was suggested.
@@ -442,6 +608,12 @@ func (f *FSM) Cancel() []Effect {
 		f.State = StateIdle
 		return nil
 
+	case StateReviewPlan:
+		f.ActivePlan = nil
+		f.PlanCursor = 0
+		f.State = StateIdle
+		return nil
+
 	case StateStreaming:
 		var effects []Effect
 		if f.StreamingText != "" {
@@ -473,6 +645,15 @@ func (f *FSM) Cancel() []Effect {
 		f.Queue = nil
 		f.CurrentToolIdx = 0
 		f.InFlight = make(map[string]bool)
+		if f.ActivePlan != nil {
+			for i := range f.ActivePlan.Steps {
+				if f.ActivePlan.Steps[i].Status == plan.StatusRunning {
+					f.ActivePlan.MarkCompleted(i, -1, ResultUserCancelled)
+				}
+			}
+			f.ActivePlan = nil
+			f.PlanCursor = 0
+		}
 		f.State = StateIdle
 		effects = append(effects, Effect{Kind: EffectCancelTools})
 		return effects
@@ -538,6 +719,30 @@ func (f *FSM) OnToolCallsReady(calls []llm.ToolCall) []Effect {
 			continue
 		}
 
+		if tc.Function.Name == "propose_plan" {
+			p, err := plan.ParsePlan(tc.Function.Arguments, f.WorkingDir)
+			if err != nil {
+				effects = append(effects, f.recordEvent(ConversationEvent{
+					Kind:     EventToolResult,
+					ToolID:   tc.ID,
+					ToolName: tc.Function.Name,
+					Content:  fmt.Sprintf("Invalid plan: %v", err),
+					IsError:  true,
+				}))
+				continue
+			}
+			f.ActivePlan = p
+			f.PlanCursor = 0
+			// Immediately record synthetic tool_result to preserve OpenAI tool_call/tool_result pairing.
+			effects = append(effects, f.recordEvent(ConversationEvent{
+				Kind:     EventToolResult,
+				ToolID:   tc.ID,
+				ToolName: tc.Function.Name,
+				Content:  "Displayed proposed plan to user.",
+			}))
+			continue
+		}
+
 		pending := f.buildPendingToolCall(tc)
 		f.Queue = append(f.Queue, pending)
 	}
@@ -545,7 +750,7 @@ func (f *FSM) OnToolCallsReady(calls []llm.ToolCall) []Effect {
 	return effects
 }
 
-// OnStreamDone finishes the streaming phase: goes Idle if no tools remain, or starts tool processing.
+// OnStreamDone finishes the streaming phase: goes Idle (or ReviewPlan) if no tools remain, or starts tool processing.
 func (f *FSM) OnStreamDone() []Effect {
 	if f.State != StateStreaming {
 		return nil
@@ -561,6 +766,10 @@ func (f *FSM) OnStreamDone() []Effect {
 	}
 
 	if len(f.Queue) == 0 {
+		if f.ActivePlan != nil {
+			f.State = StateReviewPlan
+			return effects
+		}
 		f.State = StateIdle
 		return effects
 	}
@@ -799,101 +1008,9 @@ func (f *FSM) checkPermission(tc PendingToolCall) permissions.Decision {
 }
 
 func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
-	var args map[string]any
-	_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-	strArg := func(k string) string {
-		if v, ok := args[k].(string); ok {
-			return v
-		}
-		return ""
-	}
-
-	switch tc.Function.Name {
-	case "read_file":
-		p := strArg("file_path")
-		resolved := tools.ResolveToolPath(p)
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			ReadOnly: true,
-			PermReq: permissions.Request{
-				Kind:      permissions.ToolRead,
-				FilePath:  p,
-				TargetDir: filepath.Dir(resolved),
-			},
-			Rule:    permissions.Rule{Tool: "Read", Scope: resolved, HasScope: true},
-			Summary: fmt.Sprintf("read %s", p),
-		}
-
-	case "edit_file", "write_file":
-		p := strArg("file_path")
-		resolved := tools.ResolveToolPath(p)
-		verb := "edit"
-		if tc.Function.Name == "write_file" {
-			verb = "write to"
-		}
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			PermReq: permissions.Request{
-				Kind:      permissions.ToolWrite,
-				FilePath:  p,
-				TargetDir: filepath.Dir(resolved),
-			},
-			Rule:    permissions.Rule{Tool: "Write", Scope: resolved, HasScope: true},
-			Summary: fmt.Sprintf("%s %s", verb, p),
-		}
-
-	case "execute_shell_command":
-		cmd := strArg("command")
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			PermReq: permissions.Request{
-				Kind:    permissions.ToolShell,
-				Command: cmd,
-			},
-			Rule:    permissions.Rule{Tool: "Shell", Scope: cmd, HasScope: cmd != ""},
-			Summary: fmt.Sprintf("run `%s`", cmd),
-		}
-
-	case "shell_history":
-		q := strArg("query")
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			ReadOnly: true,
-			PermReq:  permissions.Request{Kind: permissions.ToolShellHistory},
-			Rule:     permissions.Rule{Tool: "ShellHistory"},
-			Summary:  fmt.Sprintf("search your shell history for %q", q),
-		}
-
-	case "load_skill":
-		name := strArg("name")
-		hasDyn := false
-		if f.Skills != nil {
-			if s, ok := f.Skills.Get(name); ok {
-				hasDyn = skills.HasDynamicCommands(s.Body)
-			}
-		}
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			ReadOnly: true,
-			PermReq: permissions.Request{
-				Kind:       permissions.ToolLoadSkill,
-				HasDynamic: hasDyn,
-			},
-			Rule:    permissions.Rule{Tool: "LoadSkill"},
-			Summary: fmt.Sprintf("load skill %s", name),
-		}
-
-	default:
+	reg := f.ToolRegistry()
+	req, rule, summary, ok := reg.PermissionFor(tc.Function.Name, tc.Function.Arguments, f.WorkingDir)
+	if !ok {
 		return PendingToolCall{
 			ID:       tc.ID,
 			Name:     tc.Function.Name,
@@ -901,5 +1018,23 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			Rule:     permissions.Rule{Tool: tc.Function.Name},
 			Summary:  tc.Function.Name,
 		}
+	}
+	if req.Kind == permissions.ToolLoadSkill && f.Skills != nil {
+		var args struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		if s, found := f.Skills.Get(args.Name); found {
+			req.HasDynamic = skills.HasDynamicCommands(s.Body)
+		}
+	}
+	return PendingToolCall{
+		ID:       tc.ID,
+		Name:     tc.Function.Name,
+		ArgsJSON: tc.Function.Arguments,
+		ReadOnly: reg.IsReadOnly(tc.Function.Name),
+		PermReq:  req,
+		Rule:     rule,
+		Summary:  summary,
 	}
 }

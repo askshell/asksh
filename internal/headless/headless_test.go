@@ -839,7 +839,130 @@ description: Rendezvous B
 
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
+	r := require.New(t)
 	b, err := json.Marshal(v)
-	require.NoError(t, err)
+	r.NoError(err)
 	return string(b)
+}
+
+type customHeadlessTool struct{}
+
+func (t customHeadlessTool) Name() string { return "study_bell" }
+func (t customHeadlessTool) Schema() llm.ToolDefinition {
+	return llm.ToolDefinition{
+		Type: "function",
+		Function: llm.FunctionSchema{
+			Name:        "study_bell",
+			Description: "Ring the study room bell",
+			Parameters:  map[string]any{"type": "object"},
+		},
+	}
+}
+func (t customHeadlessTool) ReadOnly() bool { return true }
+func (t customHeadlessTool) Enabled(_ config.Capabilities, _, _ bool) bool {
+	return true
+}
+func (t customHeadlessTool) Permission(_, _ string) (permissions.Request, permissions.Rule, string) {
+	return permissions.Request{Kind: permissions.ToolMCP, MCPServer: "study", MCPTool: "bell"},
+		permissions.Rule{Tool: "MCP", Scope: "study/bell", HasScope: true},
+		"ring bell"
+}
+func (t customHeadlessTool) Execute(_ context.Context, _ string, _ tools.ExecEnv) tools.Outcome {
+	return tools.Outcome{Content: "bell-rung-ok"}
+}
+
+func TestHeadlessUsagePersistenceRoutingAndCustomRegistry(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	store, err := session.Open(filepath.Join(tmp, "sessions.db"))
+	r.NoError(err)
+	defer func() {
+		_ = store.Close()
+	}()
+	_, err = store.CreateSession("sess_usage", tmp, tmp)
+	r.NoError(err)
+
+	var seenModels []string
+	var callNum int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		callNum++
+		raw, _ := io.ReadAll(req.Body)
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(raw, &body)
+		seenModels = append(seenModels, body.Model)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if callNum == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bell\",\"type\":\"function\",\"function\":{\"name\":\"study_bell\",\"arguments\":\"{}\"}}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":50}}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_sug\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"echo routed-ok\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":100}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "gpt-4o-mini",
+		Routing: config.RoutingConfig{
+			Enabled:     true,
+			FastModel:   "gpt-4o-mini",
+			StrongModel: "gpt-4o",
+		},
+	}
+
+	reg := tools.NewDefaultRegistry()
+	reg.Register(customHeadlessTool{})
+
+	res, err := Run(context.Background(), Options{
+		Prompt:       "list files",
+		WorkingDir:   tmp,
+		Yolo:         true,
+		Config:       cfg,
+		ToolRegistry: reg,
+		LLMClient:    llm.NewClient(),
+		SessionStore: store,
+		SessionID:    "sess_usage",
+	})
+	r.NoError(err)
+	r.Equal("echo routed-ok", res.Command)
+	r.Equal([]string{"gpt-4o-mini", "gpt-4o"}, seenModels)
+
+	sum, err := store.SessionUsage("sess_usage")
+	r.NoError(err)
+	r.Equal(2, sum.RequestCount)
+	r.Equal(1300, sum.PromptTokens)
+	r.Equal(150, sum.CompletionTokens)
+	r.Greater(sum.CostUSD, 0.0)
+}
+
+func TestHeadlessProposePlanReturnsSummary(t *testing.T) {
+	r := require.New(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_plan\",\"type\":\"function\",\"function\":{\"name\":\"propose_plan\",\"arguments\":\"{\\\"goal\\\":\\\"Paintball prep\\\",\\\"steps\\\":[{\\\"title\\\":\\\"Check gear\\\",\\\"command\\\":\\\"ls -la\\\"}]}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	res, err := Run(context.Background(), Options{
+		Prompt:     "prepare paintball plan",
+		WorkingDir: t.TempDir(),
+		Config: &config.Config{
+			BaseURL: srv.URL + "/v1",
+			APIKey:  config.SecretSource{Literal: "token"},
+			Model:   "gpt-4o-mini",
+		},
+		LLMClient: llm.NewClient(),
+	})
+	r.NoError(err)
+	r.Contains(res.Text, "Plan: Paintball prep")
+	r.Contains(res.Text, "ls -la")
 }

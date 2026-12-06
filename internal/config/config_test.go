@@ -208,3 +208,81 @@ func TestSaveModel(t *testing.T) {
 		})
 	}
 }
+
+func TestRoutingMCPServersAndProviderTierPropagation(t *testing.T) {
+	r := require.New(t)
+	p := filepath.Join(t.TempDir(), "config.toml")
+	r.NoError(os.WriteFile(p, []byte(`
+base_url = "https://api.openai.com/v1"
+api_key = "top-key"
+model = "fast-haiku"
+provider = "openai"
+tier = "fast"
+
+[routing]
+enabled = true
+fast_model = "fast-haiku"
+strong_model = "strong-sonnet"
+
+[[models]]
+alias = "fast-haiku"
+model = "claude-3-5-haiku-latest"
+provider = "anthropic"
+tier = "fast"
+base_url = "https://api.anthropic.com/v1"
+
+[[models]]
+alias = "strong-sonnet"
+model = "gemini-2.5-pro"
+provider = "gemini"
+tier = "strong"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+
+[[mcp_servers]]
+name = "greendale"
+transport = "stdio"
+command = "study-room-mcp"
+args = ["--room", "f"]
+[mcp_servers.env]
+DEAN_KEY = "pelton"
+
+[[mcp_servers]]
+name = "cafeteria"
+transport = "http"
+url = "http://localhost:8080/mcp"
+[mcp_servers.headers]
+Authorization = "Bearer taco-tuesday"
+`), 0o600))
+
+	cfg, err := Load(p)
+	r.NoError(err)
+
+	r.True(cfg.Routing.Enabled)
+	r.Equal("fast-haiku", cfg.Routing.FastModel)
+	r.Equal("strong-sonnet", cfg.Routing.StrongModel)
+
+	epFast := cfg.ResolveModel("")
+	r.Equal("anthropic", epFast.Provider)
+	r.Equal("fast", epFast.Tier)
+	r.Equal("claude-3-5-haiku-latest", epFast.Model)
+
+	epStrong := cfg.ResolveModel("strong-sonnet")
+	r.Equal("gemini", epStrong.Provider)
+	r.Equal("strong", epStrong.Tier)
+	r.Equal("gemini-2.5-pro", epStrong.Model)
+
+	epUnknown := cfg.ResolveModel("unlisted-model")
+	r.Equal("openai", epUnknown.Provider)
+	r.Equal("fast", epUnknown.Tier)
+
+	r.Len(cfg.MCPServers, 2)
+	r.Equal("greendale", cfg.MCPServers[0].Name)
+	r.Equal("stdio", cfg.MCPServers[0].Transport)
+	r.Equal("study-room-mcp", cfg.MCPServers[0].Command)
+	r.Equal([]string{"--room", "f"}, cfg.MCPServers[0].Args)
+	r.Equal("pelton", cfg.MCPServers[0].Env["DEAN_KEY"])
+	r.Equal("cafeteria", cfg.MCPServers[1].Name)
+	r.Equal("http", cfg.MCPServers[1].Transport)
+	r.Equal("http://localhost:8080/mcp", cfg.MCPServers[1].URL)
+	r.Equal("Bearer taco-tuesday", cfg.MCPServers[1].Headers["Authorization"])
+}
