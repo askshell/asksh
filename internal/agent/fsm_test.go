@@ -397,9 +397,230 @@ func TestWave1SlashCommands(t *testing.T) {
 	})
 }
 
+func TestParallelReadOnlyBatchAndOutOfOrderCompletion(t *testing.T) {
+	r := require.New(t)
+	fsm := NewFSM(&config.Config{Model: "m", Yolo: true}, nil, nil, t.TempDir(), "", "", nil, 0)
+
+	fsm.SubmitPrompt("inspect troy, abed, and annie notes")
+	fsm.OnToolCallsReady([]llm.ToolCall{
+		{ID: "r1", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"troy.txt"}`}},
+		{ID: "r2", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"abed.txt"}`}},
+		{ID: "r3", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"annie.txt"}`}},
+	})
+
+	effs := fsm.OnStreamDone()
+	r.Equal(StateRunningTools, fsm.State)
+
+	var execIDs []string
+	for _, eff := range effs {
+		if eff.Kind == EffectExecuteTool {
+			execIDs = append(execIDs, eff.Tool.ID)
+		}
+	}
+	r.Equal([]string{"r1", "r2", "r3"}, execIDs)
+	_, startsEarly := hasEffect(effs, EffectStartStream)
+	r.False(startsEarly)
+	r.Len(fsm.InFlight, 3)
+
+	// Complete out of order: r3, then r1, then r2.
+	eff3 := fsm.OnToolCompleted("r3", tools.Outcome{Content: "annie content"})
+	_, startsAfter3 := hasEffect(eff3, EffectStartStream)
+	r.False(startsAfter3)
+	r.Equal(StateRunningTools, fsm.State)
+	r.Len(fsm.InFlight, 2)
+
+	eff1 := fsm.OnToolCompleted("r1", tools.Outcome{Content: "troy content"})
+	_, startsAfter1 := hasEffect(eff1, EffectStartStream)
+	r.False(startsAfter1)
+	r.Equal(StateRunningTools, fsm.State)
+	r.Len(fsm.InFlight, 1)
+
+	eff2 := fsm.OnToolCompleted("r2", tools.Outcome{Content: "abed content"})
+	_, startsAfter2 := hasEffect(eff2, EffectStartStream)
+	r.True(startsAfter2)
+	r.Equal(StateStreaming, fsm.State)
+	r.Empty(fsm.InFlight)
+	r.Empty(fsm.Queue)
+
+	// Verify OpenAI tool_call / tool_result pairing preserves call order despite out-of-order completion.
+	msgs := EventsToLLMMessages(fsm.Events, DefaultContextMaxChars)
+	r.Len(msgs, 5)
+	r.Equal("assistant", msgs[1].Role)
+	r.Len(msgs[1].ToolCalls, 3)
+	r.Equal([]string{"r1", "r2", "r3"}, []string{msgs[1].ToolCalls[0].ID, msgs[1].ToolCalls[1].ID, msgs[1].ToolCalls[2].ID})
+	r.Equal([]string{"r1", "r2", "r3"}, []string{msgs[2].ToolCallID, msgs[3].ToolCallID, msgs[4].ToolCallID})
+	r.Equal([]string{"troy content", "abed content", "annie content"}, []string{msgs[2].Content, msgs[3].Content, msgs[4].Content})
+}
+
+func TestParallelReadsSerializedAroundMutatingTool(t *testing.T) {
+	r := require.New(t)
+	fsm := NewFSM(&config.Config{Model: "m", Yolo: true}, nil, nil, t.TempDir(), "", "", nil, 0)
+
+	fsm.SubmitPrompt("read then run command then read history")
+	fsm.OnToolCallsReady([]llm.ToolCall{
+		{ID: "r1", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"study.txt"}`}},
+		{ID: "r2", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"greendale.txt"}`}},
+		{ID: "sh1", Type: "function", Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"echo cool"}`}},
+		{ID: "h1", Type: "function", Function: llm.ToolCallFunction{Name: "shell_history", Arguments: `{"query":"paintball"}`}},
+	})
+
+	effs := fsm.OnStreamDone()
+	r.Equal(StateRunningTools, fsm.State)
+	var batch1 []string
+	for _, eff := range effs {
+		if eff.Kind == EffectExecuteTool {
+			batch1 = append(batch1, eff.Tool.ID)
+		}
+	}
+	r.Equal([]string{"r1", "r2"}, batch1)
+	r.Len(fsm.InFlight, 2)
+
+	// Finishing first read does not start the shell command.
+	effAfterR1 := fsm.OnToolCompleted("r1", tools.Outcome{Content: "study"})
+	_, started := hasEffect(effAfterR1, EffectExecuteTool)
+	r.False(started)
+
+	// Finishing second read dispatches ONLY the serialized shell command.
+	effAfterR2 := fsm.OnToolCompleted("r2", tools.Outcome{Content: "greendale"})
+	var batch2 []string
+	for _, eff := range effAfterR2 {
+		if eff.Kind == EffectExecuteTool {
+			batch2 = append(batch2, eff.Tool.ID)
+		}
+	}
+	r.Equal([]string{"sh1"}, batch2)
+	r.Equal(StateRunningTools, fsm.State)
+
+	// Finishing shell command dispatches the trailing read-only shell_history.
+	effAfterSh1 := fsm.OnToolCompleted("sh1", tools.Outcome{Content: "cool"})
+	var batch3 []string
+	for _, eff := range effAfterSh1 {
+		if eff.Kind == EffectExecuteTool {
+			batch3 = append(batch3, eff.Tool.ID)
+		}
+	}
+	r.Equal([]string{"h1"}, batch3)
+
+	// Finishing shell_history starts the next LLM stream.
+	effAfterH1 := fsm.OnToolCompleted("h1", tools.Outcome{Content: "git log"})
+	_, restarts := hasEffect(effAfterH1, EffectStartStream)
+	r.True(restarts)
+	r.Equal(StateStreaming, fsm.State)
+}
+
+func TestParallelBatchBeforeAskAndDeny(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+	permFile := filepath.Join(tmp, ".asksh", "permissions.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(permFile), 0o755))
+	r.NoError(os.WriteFile(permFile, []byte(`
+[permissions]
+allow = ["Read(allowed.txt)"]
+deny = ["Read(.env)"]
+`), 0o600))
+
+	perms, err := permissions.NewResolver(tmp, "")
+	r.NoError(err)
+
+	fsm := NewFSM(&config.Config{Model: "m"}, perms, nil, tmp, tmp, "", nil, 0)
+	fsm.SubmitPrompt("read files")
+	fsm.OnToolCallsReady([]llm.ToolCall{
+		{ID: "r1", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"allowed.txt"}`}},
+		{ID: "r2", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":".env"}`}},
+		{ID: "h1", Type: "function", Function: llm.ToolCallFunction{Name: "shell_history", Arguments: `{"query":"dean"}`}},
+	})
+
+	// r1 batches first; r2 (Deny) and h1 (Ask) wait until r1 completes.
+	effs := fsm.OnStreamDone()
+	r.Equal(StateRunningTools, fsm.State)
+	r.Len(effs, 1)
+	r.Equal(EffectExecuteTool, effs[0].Kind)
+	r.Equal("r1", effs[0].Tool.ID)
+
+	// Once r1 finishes, r2 is denied by rules and FSM prompts for h1.
+	effAfterR1 := fsm.OnToolCompleted("r1", tools.Outcome{Content: "ok"})
+	r.Equal(StateAwaitingPermission, fsm.State)
+	cur, ok := fsm.CurrentPermissionTool()
+	r.True(ok)
+	r.Equal("h1", cur.ID)
+	r.Equal(ResultDeniedByRules, effAfterR1[1].Event.Content)
+}
+
+func TestCancelMidParallelBatchAndCleanup(t *testing.T) {
+	r := require.New(t)
+	fsm := NewFSM(&config.Config{Model: "m", Yolo: true}, nil, nil, t.TempDir(), "", "", nil, 0)
+
+	fsm.SubmitPrompt("batch")
+	fsm.OnToolCallsReady([]llm.ToolCall{
+		{ID: "r1", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"a.txt"}`}},
+		{ID: "r2", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"b.txt"}`}},
+		{ID: "r3", Type: "function", Function: llm.ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"c.txt"}`}},
+		{ID: "sh1", Type: "function", Function: llm.ToolCallFunction{Name: "execute_shell_command", Arguments: `{"command":"pwd"}`}},
+	})
+	fsm.OnStreamDone()
+
+	// Complete r1 before cancelling.
+	fsm.OnToolCompleted("r1", tools.Outcome{Content: "done a"})
+
+	cancelEffs := fsm.Cancel()
+	r.Equal(StateIdle, fsm.State)
+	r.Empty(fsm.InFlight)
+	r.Empty(fsm.Queue)
+	_, hasCancelTools := hasEffect(cancelEffs, EffectCancelTools)
+	r.True(hasCancelTools)
+
+	// Unfinished tools r2, r3, sh1 should all receive ResultUserCancelled.
+	var cancelledIDs []string
+	for _, eff := range cancelEffs {
+		if eff.Kind == EffectPersistEvent && eff.Event.Kind == EventToolResult {
+			r.Equal(ResultUserCancelled, eff.Event.Content)
+			r.True(eff.Event.IsError)
+			cancelledIDs = append(cancelledIDs, eff.Event.ToolID)
+		}
+	}
+	r.Equal([]string{"r2", "r3", "sh1"}, cancelledIDs)
+
+	// Late completion after cancel is safely ignored.
+	r.Nil(fsm.OnToolCompleted("r2", tools.Outcome{Content: "late"}))
+
+	// /new also resets InFlight cleanly.
+	fsm.InFlight["stale"] = true
+	fsm.SubmitPrompt("/new")
+	r.Empty(fsm.InFlight)
+}
+
+func TestPendingToolCallReadOnlyClassification(t *testing.T) {
+	tests := map[string]struct {
+		toolName string
+		want     bool
+	}{
+		"read_file":             {toolName: "read_file", want: true},
+		"shell_history":         {toolName: "shell_history", want: true},
+		"load_skill":            {toolName: "load_skill", want: true},
+		"edit_file":             {toolName: "edit_file", want: false},
+		"write_file":            {toolName: "write_file", want: false},
+		"execute_shell_command": {toolName: "execute_shell_command", want: false},
+		"unknown":               {toolName: "mystery_tool", want: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			fsm := NewFSM(&config.Config{Model: "m"}, nil, nil, t.TempDir(), "", "", nil, 0)
+			got := fsm.buildPendingToolCall(llm.ToolCall{
+				ID:       "id1",
+				Type:     "function",
+				Function: llm.ToolCallFunction{Name: tc.toolName, Arguments: `{}`},
+			})
+			r.Equal(tc.want, got.ReadOnly)
+		})
+	}
+}
+
 func mustJSONArgs(t *testing.T, sc SuggestedCommand) string {
 	t.Helper()
+	r := require.New(t)
 	raw, err := json.Marshal(sc)
-	require.NoError(t, err)
+	r.NoError(err)
 	return string(raw)
 }

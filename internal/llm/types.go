@@ -75,6 +75,10 @@ type SystemContext struct {
 	Shell          string
 	CWD            string
 	LastCommand    string
+	RecentCommands string
+	LastFailure    string
+	AmbientContext string
+	CurrentBuffer  string
 	Skills         []skills.SkillSummary
 	SkillsOverflow []string
 }
@@ -105,6 +109,20 @@ func BuildSystemPrompt(ctx SystemContext) string {
 	}
 	if ctx.LastCommand != "" {
 		fmt.Fprintf(&b, "- Last command: %s\n", ctx.LastCommand)
+	}
+	if ctx.RecentCommands != "" {
+		fmt.Fprintf(&b, "\nRecent commands:\n%s\n", strings.TrimRight(ctx.RecentCommands, "\r\n"))
+	}
+	if ctx.LastFailure != "" {
+		fmt.Fprintf(&b, "\nLast failure:\n%s\n", strings.TrimRight(ctx.LastFailure, "\r\n"))
+	}
+	if ctx.AmbientContext != "" {
+		fmt.Fprintf(&b, "\nAmbient context:\n%s\n", strings.TrimRight(ctx.AmbientContext, "\r\n"))
+	}
+	if ctx.CurrentBuffer != "" {
+		b.WriteString("\nMid-buffer mode:\n")
+		fmt.Fprintf(&b, "- Current shell buffer: %s\n", ctx.CurrentBuffer)
+		b.WriteString("- Complete or refine this partial command rather than starting from scratch unless asked.\n")
 	}
 
 	if len(ctx.Skills) > 0 {
