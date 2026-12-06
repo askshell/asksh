@@ -1,0 +1,642 @@
+package headless
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/rselbach/asksh/internal/agent"
+	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/history"
+	"github.com/rselbach/asksh/internal/llm"
+	"github.com/rselbach/asksh/internal/permissions"
+	"github.com/rselbach/asksh/internal/session"
+	"github.com/rselbach/asksh/internal/skills"
+	"github.com/rselbach/asksh/internal/tools"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRunSuggestedCommandAndModelOverride(t *testing.T) {
+	r := require.New(t)
+
+	var seenModel string
+	var seenUserMsg string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, err := io.ReadAll(req.Body)
+		r.NoError(err)
+
+		var body struct {
+			Model    string        `json:"model"`
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+		seenModel = body.Model
+		for _, m := range body.Messages {
+			if m.Role == "user" {
+				seenUserMsg = m.Content
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Finding Greendale rosters.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_suggest\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -rn 'Troy Barnes' rosters/\\\",\\\"danger\\\":\\\"low\\\",\\\"danger_notes\\\":\\\"read-only search\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "greendale-key"},
+		Model:   "default-model",
+	}
+
+	res, err := Run(context.Background(), Options{
+		Prompt:    "find Troy Barnes in rosters",
+		Model:     "abed-fast-model",
+		Config:    cfg,
+		LLMClient: llm.NewClient(),
+		SystemContext: llm.SystemContext{
+			OS:    "linux",
+			Shell: "zsh",
+		},
+	})
+	r.NoError(err)
+	r.Equal("abed-fast-model", seenModel)
+	r.Equal("find Troy Barnes in rosters", seenUserMsg)
+	r.Equal("Finding Greendale rosters.", res.Text)
+	r.Equal("grep -rn 'Troy Barnes' rosters/", res.Command)
+	r.Equal("low", res.Danger)
+	r.Equal("read-only search", res.DangerNotes)
+	r.Equal("high", res.Confidence)
+	r.False(res.Executed)
+	r.Nil(res.ExitCode)
+	r.Equal(0, res.ToolCalls)
+}
+
+func TestRunTextOnlyResponse(t *testing.T) {
+	r := require.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Study room F \"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"is booked by Jeff Winger.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "test-key"},
+		Model:   "dean-model",
+	}
+
+	res, err := Run(context.Background(), Options{
+		Prompt:    "who booked study room F?",
+		Config:    cfg,
+		LLMClient: llm.NewClient(),
+	})
+	r.NoError(err)
+	r.Equal("Study room F is booked by Jeff Winger.", res.Text)
+	r.Empty(res.Command)
+	r.False(res.Executed)
+}
+
+func TestRunStdinHandlingAndTruncation(t *testing.T) {
+	cases := map[string]struct {
+		prompt       string
+		stdin        string
+		wantContains []string
+		wantErr      bool
+	}{
+		"prompt and stdin": {
+			prompt:       "count errors",
+			stdin:        "ERROR Troy spilled paint\nINFO Abed filming\n",
+			wantContains: []string{"count errors", "ERROR Troy spilled paint"},
+		},
+		"stdin only starting with slash is not slash command": {
+			prompt:       "",
+			stdin:        "/var/log/greendale.log: permission denied",
+			wantContains: []string{"Stdin:", "/var/log/greendale.log: permission denied"},
+		},
+		"oversized stdin is bounded with truncation note": {
+			prompt:       "summarize log",
+			stdin:        strings.Repeat("é", 40_000), // 80,000 UTF-8 bytes > 64KB
+			wantContains: []string{"summarize log", "[stdin truncated to 64KB]"},
+		},
+		"empty prompt and empty stdin": {
+			prompt:  "   ",
+			stdin:   "",
+			wantErr: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+
+			var gotUserContent string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				raw, err := io.ReadAll(req.Body)
+				r.NoError(err)
+				var body struct {
+					Messages []llm.Message `json:"messages"`
+				}
+				r.NoError(json.Unmarshal(raw, &body))
+				for _, m := range body.Messages {
+					if m.Role == "user" {
+						gotUserContent = m.Content
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				BaseURL: srv.URL + "/v1",
+				APIKey:  config.SecretSource{Literal: "test-key"},
+				Model:   "greendale-model",
+			}
+
+			_, err := Run(context.Background(), Options{
+				Prompt:    tc.prompt,
+				StdinText: tc.stdin,
+				Config:    cfg,
+				LLMClient: llm.NewClient(),
+			})
+			if tc.wantErr {
+				r.Error(err)
+				return
+			}
+			r.NoError(err)
+			r.True(utf8.ValidString(gotUserContent))
+			for _, sub := range tc.wantContains {
+				r.Contains(gotUserContent, sub)
+			}
+			if len(tc.stdin) > maxStdinBytes {
+				r.LessOrEqual(len(gotUserContent), maxStdinBytes+256)
+			}
+		})
+	}
+}
+
+func TestRunHistoryToolAndSessionPersistence(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	histPath := filepath.Join(tmp, ".zsh_history")
+	r.NoError(os.WriteFile(histPath, []byte(
+		": 1700000100:0;docker build -t greendale/inspector-spacetime:v2 .\n",
+	), 0o600))
+	histStore := history.NewStore(histPath)
+
+	permPath := filepath.Join(tmp, ".asksh", "permissions.toml")
+	r.NoError(os.MkdirAll(filepath.Dir(permPath), 0o755))
+	r.NoError(os.WriteFile(permPath, []byte("[permissions]\nallow = [\"ShellHistory\"]\n"), 0o600))
+	perms, err := permissions.NewResolver(tmp, "")
+	r.NoError(err)
+
+	sessStore, err := session.Open(filepath.Join(tmp, "sessions.db"))
+	r.NoError(err)
+	defer func() {
+		r.NoError(sessStore.Close())
+	}()
+	_, err = sessStore.CreateSession("headless-sess", tmp, "")
+	r.NoError(err)
+
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, err := io.ReadAll(req.Body)
+		r.NoError(err)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn.Add(1) == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Checking Greendale history.\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_hist\",\"type\":\"function\",\"function\":{\"name\":\"shell_history\",\"arguments\":\"{\\\"query\\\":\\\"inspector-spacetime\\\"}\"}}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+
+		last := body.Messages[len(body.Messages)-1]
+		r.Equal("tool", last.Role)
+		r.Contains(last.Content, "greendale/inspector-spacetime:v2")
+
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Found your previous build.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cmd\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"docker build -t greendale/inspector-spacetime:v2 .\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "troy-model",
+	}
+
+	res, err := Run(context.Background(), Options{
+		Prompt:       "rebuild inspector spacetime",
+		WorkingDir:   tmp,
+		Config:       cfg,
+		Permissions:  perms,
+		LLMClient:    llm.NewClient(),
+		HistoryStore: histStore,
+		SessionStore: sessStore,
+		SessionID:    "headless-sess",
+	})
+	r.NoError(err)
+	r.Equal("Checking Greendale history.\nFound your previous build.", res.Text)
+	r.Equal("docker build -t greendale/inspector-spacetime:v2 .", res.Command)
+	r.Equal(1, res.ToolCalls)
+
+	events, err := sessStore.LoadEvents("headless-sess")
+	r.NoError(err)
+	r.GreaterOrEqual(len(events), 5)
+}
+
+func TestRunAutoDeniesPromptedToolsWithoutYoloAndAllowsWithYolo(t *testing.T) {
+	cases := map[string]struct {
+		yolo            bool
+		wantToolContent string
+	}{
+		"auto denies when permission is Ask": {
+			yolo:            false,
+			wantToolContent: agent.ResultDeniedByUser,
+		},
+		"executes read_file when Yolo is true": {
+			yolo:            true,
+			wantToolContent: "Troy and Abed in the morning",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			tmp := t.TempDir()
+			notePath := filepath.Join(tmp, "morning.txt")
+			r.NoError(os.WriteFile(notePath, []byte("Troy and Abed in the morning\n"), 0o600))
+
+			// Empty permissions resolver defaults to Ask for Read.
+			perms, err := permissions.NewResolver(tmp, "")
+			r.NoError(err)
+
+			var turn atomic.Int32
+			var observedToolResult string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				raw, err := io.ReadAll(req.Body)
+				r.NoError(err)
+				var body struct {
+					Messages []llm.Message `json:"messages"`
+				}
+				r.NoError(json.Unmarshal(raw, &body))
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				if turn.Add(1) == 1 {
+					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"morning.txt\\\"}\"}}]}}]}\n\n")
+					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+					return
+				}
+
+				observedToolResult = body.Messages[len(body.Messages)-1].Content
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n")
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				BaseURL: srv.URL + "/v1",
+				APIKey:  config.SecretSource{Literal: "token"},
+				Model:   "annie-model",
+			}
+
+			res, err := Run(context.Background(), Options{
+				Prompt:      "read morning.txt",
+				WorkingDir:  tmp,
+				Yolo:        tc.yolo,
+				Config:      cfg,
+				Permissions: perms,
+				LLMClient:   llm.NewClient(),
+			})
+			r.NoError(err)
+			r.Equal("done", res.Text)
+			r.Contains(observedToolResult, tc.wantToolContent)
+			if tc.yolo {
+				r.Equal(1, res.ToolCalls)
+			} else {
+				r.Equal(0, res.ToolCalls)
+			}
+		})
+	}
+}
+
+func TestRunAllLocalToolsInYoloMode(t *testing.T) {
+	r := require.New(t)
+	tmp := t.TempDir()
+
+	// Seed a file to read and edit, plus a skill.
+	r.NoError(os.WriteFile(filepath.Join(tmp, "schedule.txt"), []byte("Spanish 101\n"), 0o600))
+	skillDir := filepath.Join(tmp, ".asksh", "skills", "study-group")
+	r.NoError(os.MkdirAll(skillDir, 0o755))
+	r.NoError(os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: study-group\ndescription: Greendale study group helper\n---\nMeet at Study Room F.\n"), 0o600))
+	reg := skills.Discover(tmp, "")
+
+	var turn atomic.Int32
+	var toolOutputs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, err := io.ReadAll(req.Body)
+		r.NoError(err)
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		r.NoError(json.Unmarshal(raw, &body))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turn.Add(1) {
+		case 1:
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"schedule.txt\\\"}\"}},{\"index\":1,\"id\":\"c_skill\",\"type\":\"function\",\"function\":{\"name\":\"load_skill\",\"arguments\":\"{\\\"name\\\":\\\"study-group\\\"}\"}}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		case 2:
+			for _, m := range body.Messages {
+				if m.Role == "tool" {
+					toolOutputs = append(toolOutputs, m.Content)
+				}
+			}
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_edit\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"file_path\\\":\\\"schedule.txt\\\",\\\"old_string\\\":\\\"Spanish 101\\\",\\\"new_string\\\":\\\"Anthropology 101\\\"}\"}},{\"index\":1,\"id\":\"c_write\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\":\\\"notes.txt\\\",\\\"content\\\":\\\"Pierce Hawthorne\\\"}\"}},{\"index\":2,\"id\":\"c_exec\",\"type\":\"function\",\"function\":{\"name\":\"execute_shell_command\",\"arguments\":\"{\\\"command\\\":\\\"printf 'Britta Perry'\\\"}\"}}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			for _, m := range body.Messages {
+				if m.Role == "tool" {
+					toolOutputs = append(toolOutputs, m.Content)
+				}
+			}
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Updated schedule and notes.\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  config.SecretSource{Literal: "token"},
+		Model:   "shirley-model",
+	}
+
+	res, err := Run(context.Background(), Options{
+		Prompt:        "update study group files",
+		WorkingDir:    tmp,
+		UserShell:     "sh",
+		Yolo:          true,
+		Config:        cfg,
+		Skills:        reg,
+		LLMClient:     llm.NewClient(),
+		SnapshotStore: tools.NewSnapshotStore(filepath.Join(tmp, "snapshots")),
+	})
+	r.NoError(err)
+	r.Equal("Updated schedule and notes.", res.Text)
+	r.Equal(5, res.ToolCalls)
+
+	edited, err := os.ReadFile(filepath.Join(tmp, "schedule.txt"))
+	r.NoError(err)
+	r.Equal("Anthropology 101\n", string(edited))
+
+	written, err := os.ReadFile(filepath.Join(tmp, "notes.txt"))
+	r.NoError(err)
+	r.Equal("Pierce Hawthorne", string(written))
+
+	joined := strings.Join(toolOutputs, "\n")
+	r.Contains(joined, "Meet at Study Room F.")
+	r.Contains(joined, "Britta Perry")
+}
+
+func TestRunExecuteDangerPoliciesAndCapture(t *testing.T) {
+	cases := map[string]struct {
+		command      string
+		danger       string
+		yolo         bool
+		wantErr      bool
+		wantExecuted bool
+		wantExitCode int
+		wantStdout   string
+		wantStderr   string
+	}{
+		"low danger executes and captures stdout/stderr": {
+			command:      "printf 'pop pop'; printf 'dean warning' >&2",
+			danger:       "low",
+			wantExecuted: true,
+			wantExitCode: 0,
+			wantStdout:   "pop pop",
+			wantStderr:   "dean warning",
+		},
+		"medium danger executes without yolo": {
+			command:      "printf 'chang'; exit 3",
+			danger:       "medium",
+			wantExecuted: true,
+			wantExitCode: 3,
+			wantStdout:   "chang",
+		},
+		"high danger refused without yolo": {
+			command:      "echo dangerous",
+			danger:       "high",
+			yolo:         false,
+			wantErr:      true,
+			wantExecuted: false,
+		},
+		"high danger executes with yolo": {
+			command:      "printf 'paintball'",
+			danger:       "high",
+			yolo:         true,
+			wantExecuted: true,
+			wantExitCode: 0,
+			wantStdout:   "paintball",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			tmp := t.TempDir()
+
+			argsJSON, err := json.Marshal(agent.SuggestedCommand{
+				Command:    tc.command,
+				Danger:     tc.danger,
+				Confidence: "high",
+			})
+			r.NoError(err)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				chunk, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{
+							"tool_calls": []map[string]any{{
+								"index": 0,
+								"id":    "call_exec_suggest",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "suggest_command",
+									"arguments": string(argsJSON),
+								},
+							}},
+						},
+					}},
+				})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				BaseURL: srv.URL + "/v1",
+				APIKey:  config.SecretSource{Literal: "token"},
+				Model:   "greendale-model",
+			}
+
+			res, runErr := Run(context.Background(), Options{
+				Prompt:     "run it",
+				WorkingDir: tmp,
+				UserShell:  "sh",
+				Execute:    true,
+				Yolo:       tc.yolo,
+				Config:     cfg,
+				LLMClient:  llm.NewClient(),
+			})
+
+			if tc.wantErr {
+				r.Error(runErr)
+				r.False(res.Executed)
+				r.Equal(tc.command, res.Command)
+				return
+			}
+
+			r.NoError(runErr)
+			r.Equal(tc.wantExecuted, res.Executed)
+			r.NotNil(res.ExitCode)
+			r.Equal(tc.wantExitCode, *res.ExitCode)
+			r.Equal(tc.wantStdout, res.Stdout)
+			r.Equal(tc.wantStderr, res.Stderr)
+		})
+	}
+}
+
+func TestRunErrors(t *testing.T) {
+	r := require.New(t)
+
+	// Missing LLMClient.
+	_, err := Run(context.Background(), Options{
+		Prompt: "hello",
+		Config: &config.Config{BaseURL: "http://127.0.0.1:1/v1", Model: "m"},
+	})
+	r.Error(err)
+
+	// Cancelled context.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = Run(ctx, Options{
+		Prompt:    "hello",
+		LLMClient: llm.NewClient(),
+	})
+	r.ErrorIs(err, context.Canceled)
+
+	// Server error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Error(w, `{"error":{"message":"air conditioning repair annex offline"}}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	_, err = Run(context.Background(), Options{
+		Prompt: "fix AC",
+		Config: &config.Config{
+			BaseURL: srv.URL + "/v1",
+			APIKey:  config.SecretSource{Literal: "key"},
+			Model:   "troy-ac",
+		},
+		LLMClient: llm.NewClient(),
+	})
+	r.Error(err)
+	r.Contains(err.Error(), "air conditioning repair annex offline")
+}
+
+func TestFormatOutput(t *testing.T) {
+	exitZero := 0
+	exitTwo := 2
+
+	cases := map[string]struct {
+		res     Result
+		jsonOut bool
+		want    string
+	}{
+		"command only pipeline": {
+			res:     Result{Text: "Lists files", Command: "ls -la"},
+			jsonOut: false,
+			want:    "ls -la",
+		},
+		"text only pipeline": {
+			res:     Result{Text: "Greendale Seven"},
+			jsonOut: false,
+			want:    "Greendale Seven",
+		},
+		"executed stdout pipeline": {
+			res:     Result{Command: "echo hi", Executed: true, ExitCode: &exitZero, Stdout: "hi"},
+			jsonOut: false,
+			want:    "hi",
+		},
+		"executed stderr only pipeline": {
+			res:     Result{Command: "false", Executed: true, ExitCode: &exitTwo, Stderr: "failed"},
+			jsonOut: false,
+			want:    "failed",
+		},
+		"executed stdout and stderr pipeline": {
+			res:     Result{Command: "both", Executed: true, ExitCode: &exitZero, Stdout: "out", Stderr: "err"},
+			jsonOut: false,
+			want:    "out\nerr",
+		},
+		"executed empty output": {
+			res:     Result{Command: "true", Executed: true, ExitCode: &exitZero},
+			jsonOut: false,
+			want:    "",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			got, err := FormatOutput(tc.res, tc.jsonOut)
+			r.NoError(err)
+			r.Equal(tc.want, got)
+		})
+	}
+
+	t.Run("json output round-trips", func(t *testing.T) {
+		r := require.New(t)
+		in := Result{
+			Text:        "Checking Dean's office",
+			Command:     "ls /dean",
+			Danger:      "low",
+			DangerNotes: "read-only",
+			Confidence:  "high",
+			Executed:    true,
+			ExitCode:    &exitZero,
+			Stdout:      "dalmatians.txt",
+			ToolCalls:   2,
+		}
+		out, err := FormatOutput(in, true)
+		r.NoError(err)
+
+		var decoded Result
+		r.NoError(json.Unmarshal([]byte(out), &decoded))
+		r.Equal(in, decoded)
+	})
+}

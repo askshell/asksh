@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,6 +30,18 @@ type StoredEvent struct {
 	Kind      string
 	Payload   string
 	CreatedAt time.Time
+}
+
+// SessionSummary describes a session for listing and browsing.
+type SessionSummary struct {
+	ID         string
+	CWD        string
+	VCSRoot    string
+	Preview    string
+	Archived   bool
+	EventCount int
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 // Store manages local SQLite session persistence.
@@ -99,7 +112,74 @@ CREATE TABLE IF NOT EXISTS metadata (
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("migrating sessions schema: %w", err)
 	}
-	return nil
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(session_id UNINDEXED, event_id UNINDEXED, kind UNINDEXED, text);`); err != nil {
+		return fmt.Errorf("migrating events_fts virtual table: %w", err)
+	}
+	return backfillEventsFTS(db)
+}
+
+// backfillEventsFTS indexes any existing events rows not yet present in events_fts.
+func backfillEventsFTS(db *sql.DB) error {
+	rows, err := db.Query(
+		`SELECT e.id, e.session_id, e.kind, e.payload
+		 FROM events e
+		 WHERE NOT EXISTS (
+			SELECT 1 FROM events_fts f WHERE CAST(f.event_id AS INTEGER) = e.id
+		 )
+		 ORDER BY e.id ASC`,
+	)
+	if err != nil {
+		return fmt.Errorf("querying unindexed events: %w", err)
+	}
+
+	type pendingEvent struct {
+		id        int64
+		sessionID string
+		kind      string
+		payload   string
+	}
+	var pending []pendingEvent
+	for rows.Next() {
+		var ev pendingEvent
+		if err := rows.Scan(&ev.id, &ev.sessionID, &ev.kind, &ev.payload); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scanning unindexed event: %w", err)
+		}
+		pending = append(pending, ev)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterating unindexed events: %w", err)
+	}
+	// Close cursor before starting write tx because db.SetMaxOpenConns(1).
+	_ = rows.Close()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("starting backfill tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	stmt, err := tx.Prepare(`INSERT INTO events_fts (session_id, event_id, kind, text) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("preparing backfill insert: %w", err)
+	}
+	defer func() {
+		_ = stmt.Close()
+	}()
+
+	for _, ev := range pending {
+		if _, err := stmt.Exec(ev.sessionID, ev.id, ev.kind, extractSearchText(ev.kind, ev.payload)); err != nil {
+			return fmt.Errorf("backfilling event %d: %w", ev.id, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // Close closes the underlying SQLite database.
@@ -136,25 +216,50 @@ func (s *Store) FindResumable(cwd, vcsRoot string, window time.Duration) (*Store
 	}
 	cutoff := time.Now().Add(-window).Unix()
 
-	var row *sql.Row
+	query := `SELECT id, cwd, vcs_root, archived, created_at, updated_at
+		FROM sessions
+		WHERE archived = 0 AND updated_at >= ? AND vcs_root = '' AND cwd = ?
+		ORDER BY updated_at DESC LIMIT 1`
+	arg := cwd
 	if vcsRoot != "" {
-		row = s.db.QueryRow(
-			`SELECT id, cwd, vcs_root, archived, created_at, updated_at
-			 FROM sessions
-			 WHERE archived = 0 AND updated_at >= ? AND vcs_root = ?
-			 ORDER BY updated_at DESC LIMIT 1`,
-			cutoff, vcsRoot,
-		)
-	} else {
-		row = s.db.QueryRow(
-			`SELECT id, cwd, vcs_root, archived, created_at, updated_at
-			 FROM sessions
-			 WHERE archived = 0 AND updated_at >= ? AND vcs_root = '' AND cwd = ?
-			 ORDER BY updated_at DESC LIMIT 1`,
-			cutoff, cwd,
-		)
+		query = `SELECT id, cwd, vcs_root, archived, created_at, updated_at
+			FROM sessions
+			WHERE archived = 0 AND updated_at >= ? AND vcs_root = ?
+			ORDER BY updated_at DESC LIMIT 1`
+		arg = vcsRoot
 	}
+	sess, err := scanStoredSession(s.db.QueryRow(query, cutoff, arg))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("finding resumable session: %w", err)
+	}
+	return &sess, nil
+}
 
+// GetSession returns the stored session for id, or nil, nil if not found.
+func (s *Store) GetSession(id string) (*StoredSession, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	row := s.db.QueryRow(
+		`SELECT id, cwd, vcs_root, archived, created_at, updated_at
+		 FROM sessions
+		 WHERE id = ?`,
+		id,
+	)
+	sess, err := scanStoredSession(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("getting session %s: %w", id, err)
+	}
+	return &sess, nil
+}
+
+func scanStoredSession(row *sql.Row) (StoredSession, error) {
 	var (
 		sess      StoredSession
 		archived  int
@@ -162,16 +267,181 @@ func (s *Store) FindResumable(cwd, vcsRoot string, window time.Duration) (*Store
 		updatedAt int64
 	)
 	err := row.Scan(&sess.ID, &sess.CWD, &sess.VCSRoot, &archived, &createdAt, &updatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, fmt.Errorf("finding resumable session: %w", err)
+		return StoredSession{}, err
 	}
 	sess.Archived = archived != 0
 	sess.CreatedAt = time.Unix(createdAt, 0)
 	sess.UpdatedAt = time.Unix(updatedAt, 0)
-	return &sess, nil
+	return sess, nil
+}
+
+// ListSessions returns session summaries ordered by updated_at DESC.
+// A non-positive limit returns all matching sessions.
+func (s *Store) ListSessions(limit int, includeArchived bool) ([]SessionSummary, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT
+		s.id,
+		s.cwd,
+		s.vcs_root,
+		s.archived,
+		s.created_at,
+		s.updated_at,
+		(SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) AS event_count,
+		COALESCE((SELECT e.payload FROM events e WHERE e.session_id = s.id AND e.kind = 'user' ORDER BY e.id ASC LIMIT 1), '') AS first_user_payload
+	FROM sessions s`)
+	if !includeArchived {
+		b.WriteString(` WHERE s.archived = 0`)
+	}
+	b.WriteString(` ORDER BY s.updated_at DESC, s.rowid DESC`)
+
+	var args []any
+	if limit > 0 {
+		b.WriteString(` LIMIT ?`)
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing sessions: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	var out []SessionSummary
+	for rows.Next() {
+		var (
+			sum       SessionSummary
+			archived  int
+			createdAt int64
+			updatedAt int64
+			payload   string
+		)
+		if err := rows.Scan(&sum.ID, &sum.CWD, &sum.VCSRoot, &archived, &createdAt, &updatedAt, &sum.EventCount, &payload); err != nil {
+			return nil, fmt.Errorf("scanning session summary: %w", err)
+		}
+		sum.Archived = archived != 0
+		sum.CreatedAt = time.Unix(createdAt, 0)
+		sum.UpdatedAt = time.Unix(updatedAt, 0)
+		sum.Preview = extractUserPreview(payload)
+		out = append(out, sum)
+	}
+	return out, rows.Err()
+}
+
+// ForkSession creates a new session by copying events (with FTS indexing) and file_tracker metadata from sourceID.
+func (s *Store) ForkSession(sourceID, newID, cwd, vcsRoot string) (*StoredSession, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("session store is not open")
+	}
+	if sourceID == "" || newID == "" {
+		return nil, errors.New("sourceID and newID must be non-empty")
+	}
+
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("starting fork tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var existingID string
+	if err := tx.QueryRow(`SELECT id FROM sessions WHERE id = ?`, sourceID).Scan(&existingID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("source session %q not found", sourceID)
+		}
+		return nil, fmt.Errorf("checking source session %q: %w", sourceID, err)
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO sessions (id, cwd, vcs_root, archived, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)`,
+		newID, cwd, vcsRoot, now, now,
+	); err != nil {
+		return nil, fmt.Errorf("creating forked session: %w", err)
+	}
+
+	rows, err := tx.Query(
+		`SELECT kind, payload, created_at FROM events WHERE session_id = ? ORDER BY id ASC`,
+		sourceID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("reading source events: %w", err)
+	}
+	type sourceEvent struct {
+		kind      string
+		payload   string
+		createdAt int64
+	}
+	var srcEvents []sourceEvent
+	for rows.Next() {
+		var ev sourceEvent
+		if err := rows.Scan(&ev.kind, &ev.payload, &ev.createdAt); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scanning source event: %w", err)
+		}
+		srcEvents = append(srcEvents, ev)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterating source events: %w", err)
+	}
+	// Close cursor before writes because db.SetMaxOpenConns(1).
+	_ = rows.Close()
+
+	for _, ev := range srcEvents {
+		res, err := tx.Exec(
+			`INSERT INTO events (session_id, kind, payload, created_at) VALUES (?, ?, ?, ?)`,
+			newID, ev.kind, ev.payload, ev.createdAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("copying event: %w", err)
+		}
+		eventID, err := res.LastInsertId()
+		if err != nil {
+			return nil, fmt.Errorf("getting copied event id: %w", err)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO events_fts (session_id, event_id, kind, text) VALUES (?, ?, ?, ?)`,
+			newID, eventID, ev.kind, extractSearchText(ev.kind, ev.payload),
+		); err != nil {
+			return nil, fmt.Errorf("indexing copied event: %w", err)
+		}
+	}
+
+	var fileTrackerVal string
+	err = tx.QueryRow(
+		`SELECT value FROM metadata WHERE session_id = ? AND key = 'file_tracker'`,
+		sourceID,
+	).Scan(&fileTrackerVal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("reading source file_tracker metadata: %w", err)
+	}
+	if err == nil {
+		if _, err := tx.Exec(
+			`INSERT INTO metadata (session_id, key, value) VALUES (?, 'file_tracker', ?)`,
+			newID, fileTrackerVal,
+		); err != nil {
+			return nil, fmt.Errorf("copying file_tracker metadata: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing fork: %w", err)
+	}
+	return &StoredSession{
+		ID:        newID,
+		CWD:       cwd,
+		VCSRoot:   vcsRoot,
+		CreatedAt: time.Unix(now, 0),
+		UpdatedAt: time.Unix(now, 0),
+	}, nil
 }
 
 // AppendEvent inserts an event for sessionID and updates the session's updated_at timestamp.
@@ -185,11 +455,22 @@ func (s *Store) AppendEvent(sessionID, kind, payload string) error {
 		_ = tx.Rollback()
 	}()
 
-	if _, err := tx.Exec(
+	res, err := tx.Exec(
 		`INSERT INTO events (session_id, kind, payload, created_at) VALUES (?, ?, ?, ?)`,
 		sessionID, kind, payload, now,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("appending event: %w", err)
+	}
+	eventID, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("reading inserted event id: %w", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO events_fts (session_id, event_id, kind, text) VALUES (?, ?, ?, ?)`,
+		sessionID, eventID, kind, extractSearchText(kind, payload),
+	); err != nil {
+		return fmt.Errorf("indexing event: %w", err)
 	}
 	if _, err := tx.Exec(
 		`UPDATE sessions SET updated_at = ? WHERE id = ?`,
