@@ -24,7 +24,7 @@ CGO_ENABLED=0 go build -o asksh ./cmd/asksh
    asksh setup
    ```
 
-   Supports OpenAI-compatible endpoints, native Anthropic (`provider = "anthropic"`), and native Gemini (`provider = "gemini"`), plus opt-in `[routing]` between `fast_model` and `strong_model`. API keys accept a literal string, `{ env = "VAR" }`, or `{ cmd = { run = "op", args = ["read", "..."] } }`.
+   Supports OpenAI-compatible endpoints, OpenAI Responses (`provider = "openai-responses"`), native Anthropic (`provider = "anthropic"`), native Gemini (`provider = "gemini"`), and GitHub Copilot (`provider = "copilot"` via `asksh auth copilot` or `asksh setup`), plus opt-in `[routing]` between `fast_model` and `strong_model`. API keys accept a literal string, `{ env = "VAR" }`, or `{ cmd = { run = "op", args = ["read", "..."] } }`.
 
 2. Add the shell integration to your rc file:
 
@@ -57,7 +57,7 @@ CGO_ENABLED=0 go build -o asksh ./cmd/asksh
 - `asksh run <name> [key=val...] [--yolo]` / `asksh runbooks` — list and deterministically execute parameterized `RUNBOOK.md` workflows (`.asksh/runbooks/` or `~/.config/asksh/runbooks/`)
 - `asksh memory [list|set <k> <v>|rm <k>] [--global]` — manage project (`.asksh/memory.toml`) and global (`~/.config/asksh/memory.toml`) procedural memory
 - `asksh stats [--session id]` — view token usage and estimated cost
-- `asksh setup`, `asksh init <zsh|bash|fish>`, `asksh update`, `asksh version`
+- `asksh setup`, `asksh auth copilot`, `asksh init <zsh|bash|fish>`, `asksh update`, `asksh version`
 
 ## Keybindings
 

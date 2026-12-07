@@ -6,8 +6,8 @@
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `base_url` | `string` | `""` | Provider endpoint base URL (required via config, `ASKSH_BASE_URL`, or `--base-url`) |
-| `provider` | `string` | `"openai"` | Wire protocol: `"openai"` (`"openai-compatible"`), `"anthropic"` (`"claude"`), or `"gemini"` (`"google"`) |
+| `base_url` | `string` | `""` | Provider endpoint base URL (required unless `provider = "copilot"`, overridable via `ASKSH_BASE_URL` or `--base-url`) |
+| `provider` | `string` | `"openai"` | Wire protocol: `"openai"` (`"openai-compatible"`), `"openai-responses"` (`"responses"`), `"anthropic"` (`"claude"`), `"gemini"` (`"google"`), or `"copilot"` (`"github-copilot"`) |
 | `api_key` | string or table | unset | Literal string, `{ env = "VAR" }`, or `{ cmd = { run = "...", args = [...] } }` |
 | `model` | `string` | `""` | Default model ID or alias from `[[models]]` (required unless `[routing]` supplies `fast_model` or `strong_model`) |
 | `tier` | `string` | `""` | Optional metadata tier (`"fast"` or `"strong"`) |
@@ -57,11 +57,22 @@ When omitted from `[body]`, Anthropic requests default `max_tokens` to `4096` an
 Set `provider` to select the wire protocol:
 
 - `"openai"` (or `"openai-compatible"`): OpenAI Chat Completions (`POST <base_url>/chat/completions`)
+- `"openai-responses"` (or `"responses"`): OpenAI Responses SSE API (`POST <base_url>/responses`)
 - `"anthropic"` (or `"claude"`): Anthropic Messages API (`POST <base_url>/messages`)
 - `"gemini"` (or `"google"`): Gemini `streamGenerateContent` SSE API (`POST <base_url>/models/<model>:streamGenerateContent?alt=sse`)
+- `"copilot"` (or `"github-copilot"`): GitHub Copilot via OAuth Device Flow (`asksh auth copilot` or `asksh setup`), routing automatically between `/chat/completions` and `/responses` (including Codex models)
 
-!!! note "Setting `provider` explicitly for Anthropic and Gemini"
-    When `provider` is empty or omitted, `asksh` uses `"openai"`. It does not auto-detect `"anthropic"` or `"gemini"` from `base_url` or `model`. Set `provider = "anthropic"` or `provider = "gemini"` explicitly when targeting those native APIs.
+For `provider = "copilot"`, `asksh` exchanges your OAuth token stored in `~/.local/share/asksh/copilot_auth.json` for a short-lived Copilot session token and discovers the endpoint URL automatically (`base_url` may be omitted unless overriding, and explicit `api_key` overrides the stored OAuth token). Requests automatically set `X-Initiator: user` for user-prompted turns and `X-Initiator: agent` for tool-loop continuations so tool calls do not consume extra premium requests, and token counts are tracked in `asksh stats` with `$0` API spend.
+
+!!! note "Setting `provider` explicitly for non-default protocols"
+    When `provider` is empty or omitted, `asksh` uses `"openai"`. It does not auto-detect `"openai-responses"`, `"anthropic"`, `"gemini"`, or `"copilot"` from `base_url` or `model`. Set `provider` explicitly when targeting those protocols.
+
+=== "GitHub Copilot"
+
+    ```toml
+    provider = "copilot"
+    model = "claude-sonnet-4"
+    ```
 
 === "OpenRouter"
 

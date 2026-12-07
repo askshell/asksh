@@ -424,23 +424,10 @@ func postProviderSSE(
 		return nil, fmt.Errorf("sending chat request: %w", err)
 	}
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		msg := extractAPIError(rawErr)
-		if apiKey == "" {
-			return nil, fmt.Errorf("authentication required (%d): set api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
-		}
-		return nil, fmt.Errorf("authentication failed (%d): check api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		err := readAPIStatusError(resp, apiKey)
 		_ = resp.Body.Close()
-		msg := extractAPIError(rawErr)
-		if msg == "" {
-			msg = strings.TrimSpace(string(rawErr))
-		}
-		return nil, fmt.Errorf("LLM API error (%d): %s", resp.StatusCode, msg)
+		return nil, err
 	}
 
 	return resp, nil

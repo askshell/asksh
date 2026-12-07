@@ -29,6 +29,7 @@
 | `askshd.sock` | `askshd` Unix domain socket (falls back to `/tmp/askshd-<uid>.sock` if path length exceeds 96 bytes) |
 | `askshd.pid` | Running `askshd` process ID |
 | `jobs/<job-id>.json` | Persisted `askshd` background and watch job state |
+| `copilot_auth.json` | Cached GitHub Copilot OAuth token, short-lived session token, and model endpoint hints (`0600`) |
 
 ### Project-local files
 
@@ -76,6 +77,7 @@ Booleans accept `1`, `t`, `T`, `TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`, `
 | `ASKSH_LOG` | Any non-empty value enables debug logging to `asksh.log` |
 | `ASKSH_NO_UPDATE_CHECK` | Set to any truthy value (other than `""`, `"0"`, `"false"`, `"no"`) to disable background release checks |
 | `ASKSH_FROM_INSTALLER` | Suppresses the post-`setup` shell hook hint when set |
+| `ASKSH_COPILOT_CLIENT_ID` | Overrides the OAuth client ID used for GitHub Copilot device-flow login |
 
 ### Installer variables (`install.sh`)
 

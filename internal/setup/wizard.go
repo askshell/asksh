@@ -12,6 +12,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/copilotauth"
+	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/paths"
 )
 
@@ -20,6 +22,7 @@ type stepKind int
 const (
 	stepProvider stepKind = iota
 	stepCustomURL
+	stepCopilotAuth
 	stepModel
 	stepCustomModel
 	stepKeyMode
@@ -156,6 +159,22 @@ type connectionTestMsg struct {
 	err error
 }
 
+type copilotCheckAuthMsg struct {
+	gen           int
+	authenticated bool
+}
+
+type copilotDeviceCodeMsg struct {
+	gen int
+	dc  copilotauth.DeviceCode
+	err error
+}
+
+type copilotAuthDoneMsg struct {
+	gen int
+	err error
+}
+
 type keyModeOption struct {
 	mode  KeyMode
 	label string
@@ -177,8 +196,20 @@ type Model struct {
 	customURL   textField
 	baseURL     string
 
-	fetchModels    func(ctx context.Context, baseURL, apiKey string) ([]ModelInfo, error)
-	fetchGen       int
+	fetchModels        func(ctx context.Context, baseURL, apiKey string) ([]ModelInfo, error)
+	copilotStore       *copilotauth.Store
+	copilotFetchModels func(ctx context.Context, store *copilotauth.Store) ([]ModelInfo, error)
+	copilotTestConn    func(ctx context.Context, store *copilotauth.Store) error
+	copilotAuthGen     int
+	copilotCtx         context.Context
+	copilotCancel      context.CancelFunc
+	copilotChecking    bool
+	copilotRequesting  bool
+	copilotPolling     bool
+	copilotSignedIn    bool
+	copilotDeviceCode  copilotauth.DeviceCode
+	copilotAuthErr     string
+	fetchGen           int
 	modelsLoading  bool
 	modelFetchErr  string
 	modelNeedsAuth bool
@@ -222,7 +253,10 @@ func NewModel(configPath string) *Model {
 			{mode: KeyModeLiteral, label: "Direct input", hint: "Saved in config.toml (0600)"},
 			{mode: KeyModeNone, label: "No API key", hint: "Unauthenticated endpoint"},
 		},
-		fetchModels: FetchModels,
+		fetchModels:        FetchModels,
+		copilotStore:       copilotauth.NewDefaultStore(),
+		copilotFetchModels: FetchCopilotModels,
+		copilotTestConn:    TestCopilotConnection,
 	}
 }
 
@@ -276,6 +310,47 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.testErr = msg.err
 		return m, nil
 
+	case copilotCheckAuthMsg:
+		if msg.gen != m.copilotAuthGen || m.step != stepCopilotAuth {
+			return m, nil
+		}
+		m.copilotChecking = false
+		if msg.authenticated {
+			m.copilotSignedIn = true
+			m.cancelCopilotAuth()
+			m.popStepReplace()
+			return m, m.enterModelFetchStep()
+		}
+		m.copilotRequesting = true
+		return m, requestCopilotDeviceCodeCmd(m.copilotCtx, msg.gen, m.copilotStore)
+
+	case copilotDeviceCodeMsg:
+		if msg.gen != m.copilotAuthGen || m.step != stepCopilotAuth {
+			return m, nil
+		}
+		m.copilotRequesting = false
+		if msg.err != nil {
+			m.copilotAuthErr = msg.err.Error()
+			return m, nil
+		}
+		m.copilotDeviceCode = msg.dc
+		m.copilotPolling = true
+		return m, pollCopilotAuthCmd(m.copilotCtx, msg.gen, m.copilotStore, msg.dc)
+
+	case copilotAuthDoneMsg:
+		if msg.gen != m.copilotAuthGen || m.step != stepCopilotAuth {
+			return m, nil
+		}
+		m.copilotPolling = false
+		m.cancelCopilotAuth()
+		if msg.err != nil {
+			m.copilotAuthErr = msg.err.Error()
+			return m, nil
+		}
+		m.copilotSignedIn = true
+		m.popStepReplace()
+		return m, m.enterModelFetchStep()
+
 	case tea.PasteMsg:
 		switch m.step {
 		case stepCustomURL:
@@ -301,12 +376,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	keyStr := msg.String()
 	if keyStr == "ctrl+c" {
+		m.cancelCopilotAuth()
 		m.result = Result{Saved: false, ConfigPath: m.configPath}
 		return m, tea.Quit
 	}
 
 	if keyStr == "esc" {
 		m.validationErr = ""
+		if m.step == stepCopilotAuth {
+			m.cancelCopilotAuth()
+		}
 		if m.step == stepModel && m.modelsLoading {
 			m.modelsLoading = false
 			m.fetchGen++
@@ -337,6 +416,8 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleProviderKey(keyStr)
 	case stepCustomURL:
 		return m.handleCustomURLKey(msg)
+	case stepCopilotAuth:
+		return m.handleCopilotAuthKey(keyStr)
 	case stepModel:
 		return m.handleModelKey(msg)
 	case stepCustomModel:
@@ -385,6 +466,10 @@ func (m *Model) handleProviderKey(keyStr string) (tea.Model, tea.Cmd) {
 		}
 
 		m.baseURL = p.BaseURL
+		if p.UsesCopilotOAuth {
+			m.pushStep(stepCopilotAuth)
+			return m, m.startCopilotAuth()
+		}
 		if len(p.StaticModels) > 0 {
 			m.modelsLoading = false
 			m.modelFetchErr = ""
@@ -431,6 +516,9 @@ func (m *Model) enterModelFetchStep() tea.Cmd {
 	m.pushStep(stepModel)
 
 	fetchFn := m.fetchModels
+	copilotFetchFn := m.copilotFetchModels
+	copilotStore := m.copilotStore
+	usesCopilotOAuth := m.selected.UsesCopilotOAuth
 	baseURL := m.baseURL
 	keyConfigured := m.keyConfigured
 	defaultEnv := m.selected.DefaultEnv
@@ -439,6 +527,14 @@ func (m *Model) enterModelFetchStep() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
+
+		if usesCopilotOAuth {
+			if copilotFetchFn == nil {
+				copilotFetchFn = FetchCopilotModels
+			}
+			models, err := copilotFetchFn(ctx, copilotStore)
+			return modelsFetchedMsg{gen: gen, models: models, err: err}
+		}
 
 		var apiKey string
 		if keyConfigured {
@@ -453,6 +549,99 @@ func (m *Model) enterModelFetchStep() tea.Cmd {
 
 		models, err := fetchFn(ctx, baseURL, apiKey)
 		return modelsFetchedMsg{gen: gen, models: models, err: err}
+	}
+}
+
+func (m *Model) startCopilotAuth() tea.Cmd {
+	m.cancelCopilotAuth()
+	m.copilotAuthGen++
+	gen := m.copilotAuthGen
+	ctx, cancel := context.WithCancel(context.Background())
+	m.copilotCtx = ctx
+	m.copilotCancel = cancel
+	m.copilotChecking = true
+	m.copilotRequesting = false
+	m.copilotPolling = false
+	m.copilotSignedIn = false
+	m.copilotDeviceCode = copilotauth.DeviceCode{}
+	m.copilotAuthErr = ""
+
+	store := m.copilotStore
+	return func() tea.Msg {
+		if store == nil {
+			store = copilotauth.NewDefaultStore()
+		}
+		_, _, err := store.Resolve(ctx, "", "", false)
+		return copilotCheckAuthMsg{gen: gen, authenticated: err == nil}
+	}
+}
+
+func (m *Model) cancelCopilotAuth() {
+	m.copilotAuthGen++
+	if m.copilotCancel != nil {
+		m.copilotCancel()
+		m.copilotCancel = nil
+	}
+	m.copilotCtx = nil
+}
+
+func (m *Model) popStepReplace() {
+	if n := len(m.history); n > 0 {
+		m.step = m.history[n-1]
+		m.history = m.history[:n-1]
+	}
+}
+
+func (m *Model) handleCopilotAuthKey(keyStr string) (tea.Model, tea.Cmd) {
+	if m.copilotAuthErr != "" && (keyStr == "r" || keyStr == "enter") {
+		return m, m.startCopilotAuth()
+	}
+	return m, nil
+}
+
+func requestCopilotDeviceCodeCmd(ctx context.Context, gen int, store *copilotauth.Store) tea.Cmd {
+	return func() tea.Msg {
+		if store == nil {
+			store = copilotauth.NewDefaultStore()
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dc, err := store.RequestDeviceCode(ctx, copilotauth.DefaultGitHubHost)
+		return copilotDeviceCodeMsg{gen: gen, dc: dc, err: err}
+	}
+}
+
+func pollCopilotAuthCmd(ctx context.Context, gen int, store *copilotauth.Store, dc copilotauth.DeviceCode) tea.Cmd {
+	return func() tea.Msg {
+		if store == nil {
+			store = copilotauth.NewDefaultStore()
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		oauthToken, err := store.PollAccessToken(ctx, copilotauth.DefaultGitHubHost, dc)
+		if err != nil {
+			return copilotAuthDoneMsg{gen: gen, err: err}
+		}
+		st, err := store.ExchangeToken(ctx, copilotauth.DefaultGitHubHost, oauthToken)
+		if err != nil {
+			return copilotAuthDoneMsg{gen: gen, err: err}
+		}
+		state := copilotauth.AuthState{
+			GitHubHost:   copilotauth.DefaultGitHubHost,
+			OAuthToken:   oauthToken,
+			CopilotToken: st.Token,
+			APIBaseURL:   st.APIBaseURL,
+			ExpiresAt:    st.ExpiresAt,
+		}
+		if existing, loadErr := store.Load(); loadErr == nil && len(existing.ModelEndpoints) > 0 {
+			state.ModelEndpoints = existing.ModelEndpoints
+		}
+		if err := store.Save(state); err != nil {
+			return copilotAuthDoneMsg{gen: gen, err: err}
+		}
+		return copilotAuthDoneMsg{gen: gen}
 	}
 }
 
@@ -660,8 +849,6 @@ func (m *Model) applyModelFilter() {
 
 func (m *Model) customModelPlaceholder() string {
 	switch m.selected.ID {
-	case "ollama":
-		return "qwen2.5-coder:7b"
 	case "deepseek":
 		return "deepseek-flash"
 	case "opencode-go":
@@ -670,6 +857,8 @@ func (m *Model) customModelPlaceholder() string {
 		return "claude-sonnet-4-6"
 	case "openrouter":
 		return "anthropic/claude-sonnet-4"
+	case "copilot":
+		return "claude-sonnet-4"
 	default:
 		return "model-id"
 	}
@@ -695,7 +884,7 @@ func (m *Model) handleReviewKey(keyStr string) (tea.Model, tea.Cmd) {
 		m.testDone = false
 		m.testErr = nil
 		res := m.buildResult(false)
-		return m, testConnectionCmd(res)
+		return m, testConnectionCmd(res, m.copilotStore, m.copilotTestConn)
 
 	case "enter":
 		res := m.buildResult(true)
@@ -713,6 +902,7 @@ func (m *Model) buildResult(saved bool) Result {
 	return Result{
 		Saved:        saved,
 		ConfigPath:   m.configPath,
+		Provider:     m.selected.Provider,
 		ProviderName: m.selected.Name,
 		BaseURL:      m.baseURL,
 		Model:        m.chosenModel,
@@ -723,10 +913,16 @@ func (m *Model) buildResult(saved bool) Result {
 	}
 }
 
-func testConnectionCmd(res Result) tea.Cmd {
+func testConnectionCmd(res Result, store *copilotauth.Store, copilotTest func(context.Context, *copilotauth.Store) error) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if res.Provider == string(llm.ProviderCopilot) {
+			if copilotTest == nil {
+				copilotTest = TestCopilotConnection
+			}
+			return connectionTestMsg{err: copilotTest(ctx, store)}
+		}
 		apiKey, err := res.SecretSource().Resolve(ctx)
 		if err != nil {
 			return connectionTestMsg{err: err}
@@ -767,10 +963,36 @@ func (m *Model) View() tea.View {
 		body.WriteString(m.customURL.Render() + "\n")
 		footer = "[Enter] Continue  [Esc] Back"
 
+	case stepCopilotAuth:
+		body.WriteString(titleStyle.Render("Sign in to GitHub Copilot") + "\n\n")
+		switch {
+		case m.copilotChecking:
+			body.WriteString(dimStyle.Render("Checking existing GitHub Copilot credentials…") + "\n")
+			footer = "[Esc] Back"
+		case m.copilotRequesting:
+			body.WriteString(dimStyle.Render("Requesting device code from GitHub…") + "\n")
+			footer = "[Esc] Back"
+		case m.copilotAuthErr != "":
+			body.WriteString(redStyle.Render("✗ "+m.copilotAuthErr) + "\n")
+			footer = "[r] Retry  [Esc] Back"
+		case m.copilotPolling:
+			body.WriteString("Open this URL in your browser and enter the code below:\n\n")
+			fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("URL", 8)), m.copilotDeviceCode.VerificationURI)
+			fmt.Fprintf(&body, "  %s %s\n\n", dimStyle.Render(padRight("Code", 8)), selStyle.Render(m.copilotDeviceCode.UserCode))
+			body.WriteString(dimStyle.Render("Waiting for authorization…") + "\n")
+			footer = "[Esc] Cancel"
+		default:
+			footer = "[Esc] Back"
+		}
+
 	case stepModel:
 		body.WriteString(titleStyle.Render("Choose a default model") + "\n\n")
 		if m.modelsLoading {
-			body.WriteString(dimStyle.Render("Fetching models from "+m.baseURL+"…") + "\n")
+			source := m.baseURL
+			if m.selected.UsesCopilotOAuth {
+				source = "GitHub Copilot"
+			}
+			body.WriteString(dimStyle.Render("Fetching models from "+source+"…") + "\n")
 			footer = "[Esc] Back"
 			break
 		}
@@ -884,9 +1106,15 @@ func (m *Model) View() tea.View {
 			fmt.Fprintf(&body, "Config file: %s\n\n", disp)
 		}
 		fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("Provider", 10)), m.selected.Name)
-		fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("Base URL", 10)), m.baseURL)
+		if strings.TrimSpace(m.baseURL) != "" {
+			fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("Base URL", 10)), m.baseURL)
+		}
 		fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("Model", 10)), m.chosenModel)
-		fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("API Key", 10)), m.reviewKeySummary())
+		if m.selected.UsesCopilotOAuth {
+			fmt.Fprintf(&body, "  %s GitHub OAuth (%s)\n", dimStyle.Render(padRight("Auth", 10)), greenStyle.Render("✓ signed in"))
+		} else {
+			fmt.Fprintf(&body, "  %s %s\n", dimStyle.Render(padRight("API Key", 10)), m.reviewKeySummary())
+		}
 
 		if m.testingConn {
 			body.WriteString("\n  " + dimStyle.Render("Testing connection..."))
@@ -928,6 +1156,18 @@ func truncateRunes(s string, maxLen int) string {
 }
 
 func (m *Model) stepProgress() (int, int) {
+	if m.selected.UsesCopilotOAuth {
+		switch m.step {
+		case stepProvider:
+			return 1, 4
+		case stepCopilotAuth:
+			return 2, 4
+		case stepModel, stepCustomModel:
+			return 3, 4
+		case stepReview:
+			return 4, 4
+		}
+	}
 	if m.selected.SkipKeyByDefault {
 		switch m.step {
 		case stepProvider, stepCustomURL:

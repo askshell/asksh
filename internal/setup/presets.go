@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/copilotauth"
 	"github.com/rselbach/asksh/internal/llm"
 )
 
@@ -32,14 +33,16 @@ const (
 	KeyModeNone
 )
 
-// Preset describes a preconfigured OpenAI-compatible provider option.
+// Preset describes a preconfigured LLM provider option.
 type Preset struct {
 	ID               string
 	Name             string
 	Description      string
+	Provider         string
 	BaseURL          string
 	DefaultEnv       string
 	SkipKeyByDefault bool
+	UsesCopilotOAuth bool
 	StaticModels     []ModelInfo
 }
 
@@ -85,11 +88,12 @@ func Presets() []Preset {
 			},
 		},
 		{
-			ID:               "ollama",
-			Name:             "Ollama (local)",
-			Description:      "http://localhost:11434/v1",
-			BaseURL:          "http://localhost:11434/v1",
+			ID:               "copilot",
+			Name:             "GitHub Copilot",
+			Description:      "Sign in with GitHub OAuth",
+			Provider:         string(llm.ProviderCopilot),
 			SkipKeyByDefault: true,
+			UsesCopilotOAuth: true,
 		},
 		{
 			ID:          "custom",
@@ -103,6 +107,7 @@ func Presets() []Preset {
 type Result struct {
 	Saved        bool
 	ConfigPath   string
+	Provider     string
 	ProviderName string
 	BaseURL      string
 	Model        string
@@ -206,7 +211,12 @@ func ParseCommandLine(raw string) (*config.CommandSpec, error) {
 // RenderConfigTOML formats res as a clean config.toml file.
 func RenderConfigTOML(res Result) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "base_url = %s\n", strconv.Quote(strings.TrimSpace(res.BaseURL)))
+	if prov := strings.TrimSpace(res.Provider); prov != "" && prov != string(llm.ProviderOpenAI) {
+		fmt.Fprintf(&b, "provider = %s\n", strconv.Quote(prov))
+	}
+	if base := strings.TrimSpace(res.BaseURL); base != "" {
+		fmt.Fprintf(&b, "base_url = %s\n", strconv.Quote(base))
+	}
 
 	switch res.KeyMode {
 	case KeyModeEnv:
@@ -375,6 +385,42 @@ func FetchModels(ctx context.Context, baseURL, apiKey string) ([]ModelInfo, erro
 		return models[i].ID < models[j].ID
 	})
 	return models, nil
+}
+
+// FetchCopilotModels resolves the active Copilot session token and fetches picker-eligible models,
+// caching per-model endpoint hints in store.
+func FetchCopilotModels(ctx context.Context, store *copilotauth.Store) ([]ModelInfo, error) {
+	if store == nil {
+		store = copilotauth.NewDefaultStore()
+	}
+	reqCtx, cancel := ensureTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	token, apiBase, err := store.Resolve(reqCtx, "", "", false)
+	if err != nil {
+		return nil, err
+	}
+	rawModels, err := store.FetchModels(reqCtx, token, apiBase)
+	if err != nil {
+		return nil, err
+	}
+	models := make([]ModelInfo, 0, len(rawModels))
+	for _, item := range rawModels {
+		if ep := copilotauth.PreferredEndpointFromSupported(item.SupportedEndpoints); ep != "" {
+			store.RecordEndpoint(item.ID, ep)
+		}
+		models = append(models, ModelInfo{
+			ID:   item.ID,
+			Name: item.Name,
+		})
+	}
+	return models, nil
+}
+
+// TestCopilotConnection verifies GitHub Copilot authentication and model discovery reachability.
+func TestCopilotConnection(ctx context.Context, store *copilotauth.Store) error {
+	_, err := FetchCopilotModels(ctx, store)
+	return err
 }
 
 // TestConnection verifies endpoint reachability and authentication via GET /models, falling back to POST /chat/completions.

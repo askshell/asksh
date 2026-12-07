@@ -55,9 +55,11 @@ type Usage struct {
 type Provider string
 
 const (
-	ProviderOpenAI    Provider = "openai"
-	ProviderAnthropic Provider = "anthropic"
-	ProviderGemini    Provider = "gemini"
+	ProviderOpenAI          Provider = "openai"
+	ProviderOpenAIResponses Provider = "openai-responses"
+	ProviderAnthropic       Provider = "anthropic"
+	ProviderGemini          Provider = "gemini"
+	ProviderCopilot         Provider = "copilot"
 )
 
 // ParseProvider normalizes a provider string into a known Provider, defaulting to ProviderOpenAI when empty.
@@ -65,10 +67,14 @@ func ParseProvider(s string) (Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", string(ProviderOpenAI), "openai-compatible":
 		return ProviderOpenAI, nil
+	case string(ProviderOpenAIResponses), "responses":
+		return ProviderOpenAIResponses, nil
 	case string(ProviderAnthropic), "claude":
 		return ProviderAnthropic, nil
 	case string(ProviderGemini), "google":
 		return ProviderGemini, nil
+	case string(ProviderCopilot), "github-copilot", "github_copilot":
+		return ProviderCopilot, nil
 	default:
 		return "", fmt.Errorf("unknown provider %q", s)
 	}
@@ -82,6 +88,8 @@ func InferProvider(model, baseURL string) Provider {
 		return ProviderAnthropic
 	case strings.Contains(lowerURL, "generativelanguage.googleapis.com"):
 		return ProviderGemini
+	case strings.Contains(lowerURL, "githubcopilot.com"):
+		return ProviderCopilot
 	}
 
 	lowerModel := strings.ToLower(strings.TrimSpace(model))

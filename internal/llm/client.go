@@ -2,12 +2,12 @@ package llm
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,9 +21,17 @@ import (
 // UserAgent identifies asksh on outbound LLM HTTP requests.
 const UserAgent = "asksh/0.1.0"
 
-// Client calls OpenAI-compatible Chat Completions endpoints over HTTP SSE.
+// CopilotAuth resolves short-lived GitHub Copilot tokens and remembers per-model endpoint preferences.
+type CopilotAuth interface {
+	Resolve(ctx context.Context, explicitToken, explicitBaseURL string, forceRefresh bool) (token string, baseURL string, err error)
+	PreferredEndpoint(model string) string
+	RecordEndpoint(model, endpoint string)
+}
+
+// Client calls configured LLM provider endpoints over HTTP SSE.
 type Client struct {
-	http *http.Client
+	http        *http.Client
+	copilotAuth CopilotAuth
 }
 
 // NewClient returns a Client with sensible transport timeouts and no overall request deadline (streams may run long).
@@ -39,6 +47,12 @@ func NewClient() *Client {
 	return &Client{
 		http: &http.Client{Transport: transport},
 	}
+}
+
+// WithCopilotAuth configures Copilot OAuth/session resolution on c.
+func (c *Client) WithCopilotAuth(auth CopilotAuth) *Client {
+	c.copilotAuth = auth
+	return c
 }
 
 // ChatCompletionsURL appends /chat/completions to baseURL, preserving any existing path prefix.
@@ -84,14 +98,37 @@ func (c *Client) StreamChat(
 		return StreamAnthropic(ctx, c.http, ep, apiKey, req, emit)
 	case ProviderGemini:
 		return StreamGemini(ctx, c.http, ep, apiKey, req, emit)
+	case ProviderOpenAIResponses:
+		return StreamResponses(ctx, c.http, ep, apiKey, req, emit)
+	case ProviderCopilot:
+		return c.streamCopilot(ctx, ep, apiKey, req, emit)
+	default:
+		return streamChatCompletions(ctx, c.http, ep, apiKey, nil, req, true, emit)
 	}
+}
 
+func streamChatCompletions(
+	ctx context.Context,
+	httpClient *http.Client,
+	ep config.ResolvedEndpoint,
+	apiKey string,
+	defaultHeaders map[string]string,
+	req ChatRequest,
+	estimateCost bool,
+	emit func(StreamEvent),
+) error {
 	endpoint, err := ChatCompletionsURL(ep.BaseURL)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(ep.Model) == "" {
 		return errors.New("model is not configured")
+	}
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	if emit == nil {
+		emit = func(StreamEvent) {}
 	}
 
 	payload := make(map[string]any, len(ep.Body)+5)
@@ -108,55 +145,73 @@ func (c *Client) StreamChat(
 		payload["tools"] = req.Tools
 	}
 
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshaling chat request: %w", err)
+	headers := maps.Clone(defaultHeaders)
+	if headers == nil {
+		headers = make(map[string]string)
+	}
+	if req.SessionID != "" {
+		if parsed, parseErr := url.Parse(endpoint); parseErr == nil && IsOpenCodeHost(parsed.Hostname()) {
+			headers["x-opencode-session"] = req.SessionID
+		}
+	}
+	if apiKey != "" && headers["Authorization"] == "" {
+		headers["Authorization"] = "Bearer " + apiKey
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	resp, err := postProviderSSE(ctx, httpClient, endpoint, payload, headers, ep.Headers, apiKey)
 	if err != nil {
-		return fmt.Errorf("creating HTTP request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("User-Agent", UserAgent)
-	if req.SessionID != "" && httpReq.URL != nil && IsOpenCodeHost(httpReq.URL.Hostname()) {
-		httpReq.Header.Set("x-opencode-session", req.SessionID)
-	}
-	if apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	for k, v := range ep.Headers {
-		resolved := strings.ReplaceAll(v, "{{api_key}}", apiKey)
-		httpReq.Header.Set(k, resolved)
-	}
-
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("sending chat request: %w", err)
+		return err
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
+	return parseSSEStream(ctx, resp.Body, ep.Model, estimateCost, emit)
+}
+
+type apiStatusError struct {
+	statusCode int
+	code       string
+	message    string
+	err        error
+}
+
+func (e *apiStatusError) Error() string {
+	return e.err.Error()
+}
+
+func (e *apiStatusError) Unwrap() error {
+	return e.err
+}
+
+func readAPIStatusError(resp *http.Response, apiKey string) error {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		msg := extractAPIError(rawErr)
+		code, msg := extractAPIErrorDetails(rawErr)
+		var inner error
 		if apiKey == "" {
-			return fmt.Errorf("authentication required (%d): set api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
+			inner = fmt.Errorf("authentication required (%d): set api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
+		} else {
+			inner = fmt.Errorf("authentication failed (%d): check api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
 		}
-		return fmt.Errorf("authentication failed (%d): check api_key in config.toml or ASKSH_API_KEY%s", resp.StatusCode, suffixIfNonEmpty(msg))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		msg := extractAPIError(rawErr)
-		if msg == "" {
-			msg = strings.TrimSpace(string(rawErr))
+		return &apiStatusError{
+			statusCode: resp.StatusCode,
+			code:       code,
+			message:    msg,
+			err:        inner,
 		}
-		return fmt.Errorf("LLM API error (%d): %s", resp.StatusCode, msg)
 	}
-
-	return parseSSEStream(ctx, resp.Body, ep.Model, emit)
+	rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	code, msg := extractAPIErrorDetails(rawErr)
+	if msg == "" {
+		msg = strings.TrimSpace(string(rawErr))
+	}
+	return &apiStatusError{
+		statusCode: resp.StatusCode,
+		code:       code,
+		message:    msg,
+		err:        fmt.Errorf("LLM API error (%d): %s", resp.StatusCode, msg),
+	}
 }
 
 func suffixIfNonEmpty(s string) string {
@@ -167,19 +222,32 @@ func suffixIfNonEmpty(s string) string {
 }
 
 func extractAPIError(body []byte) string {
+	_, msg := extractAPIErrorDetails(body)
+	return msg
+}
+
+func extractAPIErrorDetails(body []byte) (code, msg string) {
 	var parsed struct {
 		Error struct {
+			Code    any    `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
+		Code    any    `json:"code"`
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return ""
+		return "", ""
 	}
-	if parsed.Error.Message != "" {
-		return parsed.Error.Message
+	if s, ok := parsed.Error.Code.(string); ok {
+		code = s
+	} else if s, ok := parsed.Code.(string); ok {
+		code = s
 	}
-	return parsed.Message
+	msg = parsed.Error.Message
+	if msg == "" {
+		msg = parsed.Message
+	}
+	return code, msg
 }
 
 type sseUsage struct {
@@ -212,7 +280,7 @@ type sseChunk struct {
 	} `json:"error"`
 }
 
-func parseSSEStream(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
+func parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost bool, emit func(StreamEvent)) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -340,7 +408,9 @@ func parseSSEStream(ctx context.Context, r io.Reader, model string, emit func(St
 	}
 
 	if hasUsage {
-		usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
+		if estimateCost {
+			usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
+		}
 		emit(StreamEvent{
 			Kind:  EventUsage,
 			Usage: &usage,

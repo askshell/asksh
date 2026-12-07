@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/copilotauth"
 	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/llm"
@@ -201,7 +202,11 @@ func runDaemonHeadless(ctx context.Context, prompt, workDir, targetURI string) (
 			ep = cfg.ResolveModel(fallback)
 		}
 	}
-	if strings.TrimSpace(ep.BaseURL) == "" {
+	provider, err := llm.ParseProvider(ep.Provider)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(ep.BaseURL) == "" && provider != llm.ProviderCopilot {
 		return "", errors.New("no base_url configured for daemon task")
 	}
 	if strings.TrimSpace(ep.Model) == "" {
@@ -252,7 +257,7 @@ func runDaemonHeadless(ctx context.Context, prompt, workDir, targetURI string) (
 		Permissions:   perms,
 		Skills:        skillReg,
 		ToolRegistry:  tools.NewDefaultRegistry(),
-		LLMClient:     llm.NewClient(),
+		LLMClient:     llm.NewClient().WithCopilotAuth(copilotauth.NewDefaultStore()),
 		FileTracker:   tools.NewFileReadTracker(),
 		SystemContext: llm.SystemContext{
 			Date:           time.Now().Format("January 2, 2006"),

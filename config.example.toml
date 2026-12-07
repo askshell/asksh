@@ -5,7 +5,7 @@
 #   ASKSH_BASE_URL, ASKSH_API_KEY, ASKSH_MODEL, ASKSH_YOLO,
 #   ASKSH_AUTO_APPROVE_RISK, ASKSH_SESSION_CONTINUE, ASKSH_HISTORY_FILE
 
-# Provider endpoint base URL (OpenAI-compatible, Anthropic, or Gemini).
+# Provider endpoint base URL (OpenAI-compatible, Anthropic, Gemini; optional for Copilot).
 # Examples:
 #   OpenRouter: https://openrouter.ai/api/v1
 #   DeepSeek:   https://api.deepseek.com/v1
@@ -15,7 +15,7 @@
 #   Ollama:     http://localhost:11434/v1
 base_url = "https://openrouter.ai/api/v1"
 
-# Optional provider protocol ("openai", "anthropic", or "gemini"); auto-detected from base_url/model if omitted.
+# Optional provider protocol ("openai", "openai-responses", "anthropic", "gemini", or "copilot"); defaults to "openai" if omitted.
 # provider = "openai"
 
 # API key can be a literal string, an environment variable, or a command:
@@ -100,6 +100,13 @@ tier = "fast"
 model = "qwen2.5-coder:7b"
 base_url = "http://localhost:11434/v1"
 api_key = ""
+
+# GitHub Copilot subscription (run `asksh auth copilot` or `asksh setup`):
+# [[models]]
+# alias = "copilot"
+# name = "GitHub Copilot"
+# provider = "copilot"
+# model = "claude-sonnet-4"
 
 # External MCP servers (stdio or Streamable HTTP).
 # [[mcp_servers]]

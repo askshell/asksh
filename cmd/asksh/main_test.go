@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rselbach/asksh/internal/agent"
+	"github.com/rselbach/asksh/internal/copilotauth"
 	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/llm"
@@ -876,4 +877,92 @@ func TestDaemonRecordPromptBGWatchAndJobs(t *testing.T) {
 	var cancelOut bytes.Buffer
 	r.NoError(runJobs([]string{"cancel", watchID}, &cancelOut))
 	r.Contains(cancelOut.String(), "Cancelled job "+watchID)
+}
+
+func TestRunAuthCopilot(t *testing.T) {
+	r := require.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/login/device/code":
+			_, _ = fmt.Fprint(w, `{"device_code":"dc-greendale","user_code":"ABED-4242","verification_uri":"https://github.com/login/device","expires_in":60,"interval":1}`)
+		case "/login/oauth/access_token":
+			_, _ = fmt.Fprint(w, `{"access_token":"gho_greendale_oauth"}`)
+		case "/copilot_internal/v2/token":
+			r.Equal("token gho_greendale_oauth", req.Header.Get("Authorization"))
+			_, _ = fmt.Fprintf(w, `{"token":"tid=copilot_session","expires_at":%d,"endpoints":{"api":"https://api.githubcopilot.com"}}`, time.Now().Add(time.Hour).Unix())
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	authPath := filepath.Join(t.TempDir(), "copilot_auth.json")
+	store := copilotauth.NewStore(authPath).WithBaseURLs(srv.URL, srv.URL)
+
+	var out bytes.Buffer
+	r.NoError(runAuthWithStore([]string{"copilot", "--status"}, &out, store))
+	r.Contains(out.String(), "Not signed in")
+
+	out.Reset()
+	r.NoError(runAuthWithStore([]string{"copilot"}, &out, store))
+	r.Contains(out.String(), "ABED-4242")
+	r.Contains(out.String(), "https://github.com/login/device")
+	r.Contains(out.String(), "Signed in to GitHub Copilot (github.com)")
+
+	out.Reset()
+	r.NoError(runAuthWithStore([]string{"copilot", "--status"}, &out, store))
+	r.Contains(out.String(), "Signed in to GitHub Copilot")
+	r.Contains(out.String(), "Host:     github.com")
+	r.Contains(out.String(), "https://api.githubcopilot.com")
+	r.NotContains(out.String(), "gho_greendale_oauth")
+	r.NotContains(out.String(), "tid=copilot_session")
+
+	out.Reset()
+	r.NoError(runAuthWithStore([]string{"copilot", "--logout"}, &out, store))
+	r.Contains(out.String(), "Signed out of GitHub Copilot.")
+
+	_, statErr := os.Stat(authPath)
+	r.ErrorIs(statErr, os.ErrNotExist)
+}
+
+func TestRunInlineCopilotAllowsEmptyBaseURL(t *testing.T) {
+	r := require.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.Equal("/chat/completions", req.URL.Path)
+		r.Equal("Bearer tid=inline-session", req.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Greendale ls.\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	workDir := filepath.Join(tmp, "work")
+	r.NoError(os.MkdirAll(cfgDir, 0o755))
+	r.NoError(os.MkdirAll(workDir, 0o755))
+	r.NoError(os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("provider = \"copilot\"\nmodel = \"claude-sonnet-4\"\n"), 0o600))
+
+	t.Setenv("HOME", tmp)
+	t.Setenv("ASKSH_CONFIG_DIR", cfgDir)
+	t.Setenv("ASKSH_DATA_DIR", dataDir)
+	t.Chdir(workDir)
+
+	store := copilotauth.NewDefaultStore()
+	r.NoError(store.Save(copilotauth.AuthState{
+		GitHubHost:   "github.com",
+		OAuthToken:   "gho_inline",
+		CopilotToken: "tid=inline-session",
+		APIBaseURL:   srv.URL,
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}))
+
+	var out bytes.Buffer
+	err := runInlineWithIO([]string{"-p", "list files"}, os.Stdin, &out)
+	r.NoError(err)
+	r.Contains(out.String(), "Greendale ls.")
 }

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/copilotauth"
 	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/history"
@@ -68,6 +70,8 @@ func run(args []string) error {
 			return nil
 		case "setup":
 			return runSetup(args[1:])
+		case "auth":
+			return runAuth(args[1:], os.Stdout)
 		case "update", "upgrade":
 			return runUpdate(args[1:])
 		case "inline":
@@ -135,6 +139,7 @@ Usage:
   asksh memory [list|set <k> <v>|rm <k>]      Inspect or update procedural memory
   asksh stats [--session id]                  Show token usage and estimated cost
   asksh setup [--config path]                 Run interactive configuration wizard
+  asksh auth copilot [--enterprise host]      Authenticate with GitHub Copilot via OAuth
   asksh init <zsh|bash|fish>                  Print shell keybinding integration
   asksh update                                Update asksh to the latest release
   asksh version                               Print version
@@ -177,6 +182,123 @@ func runSetup(args []string) error {
 
 	writeSetupSuccess(os.Stdout, res.ConfigPath, detectShell(), os.Getenv("ASKSH_FROM_INSTALLER") == "")
 	return nil
+}
+
+func runAuth(args []string, w io.Writer) error {
+	return runAuthWithStore(args, w, copilotauth.NewDefaultStore())
+}
+
+func runAuthWithStore(args []string, w io.Writer, store *copilotauth.Store) error {
+	const usage = "usage: asksh auth copilot [--enterprise <host>] [--status] [--logout]"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	if args[0] != "copilot" {
+		return fmt.Errorf("unknown auth provider %q (%s)", args[0], usage)
+	}
+
+	fs := flag.NewFlagSet("auth copilot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		enterprise string
+		status     bool
+		logout     bool
+	)
+	fs.StringVar(&enterprise, "enterprise", "", "")
+	fs.BoolVar(&status, "status", false, "")
+	fs.BoolVar(&logout, "logout", false, "")
+	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) > 0 {
+		return errors.New(usage)
+	}
+	if status && logout {
+		return errors.New("--status and --logout cannot be used together")
+	}
+
+	if logout {
+		if err := store.Delete(); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(w, "Signed out of GitHub Copilot.")
+		return nil
+	}
+
+	if status {
+		state, err := store.Load()
+		if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(state.OAuthToken) == "") {
+			_, _ = fmt.Fprintln(w, "Not signed in to GitHub Copilot. Run 'asksh auth copilot' to authenticate.")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		host := copilotauth.NormalizeHost(state.GitHubHost)
+		apiBase := strings.TrimSpace(state.APIBaseURL)
+		if apiBase == "" {
+			if strings.HasSuffix(host, ".ghe.com") {
+				apiBase = "https://copilot-api." + host
+			} else {
+				apiBase = copilotauth.DefaultAPIBaseURL
+			}
+		}
+		sessionDesc := "not cached (will exchange on next request)"
+		if strings.HasSuffix(host, ".ghe.com") {
+			sessionDesc = "direct enterprise OAuth token"
+		} else if state.CopilotToken != "" && state.ExpiresAt > 0 {
+			exp := time.Unix(state.ExpiresAt, 0).UTC()
+			if time.Now().UTC().Before(exp) {
+				sessionDesc = "cached until " + exp.Format(time.RFC3339)
+			} else {
+				sessionDesc = "expired (will refresh on next request)"
+			}
+		}
+		_, _ = fmt.Fprintf(w, "Signed in to GitHub Copilot\n  Host:     %s\n  API URL:  %s\n  Session:  %s\n", host, apiBase, sessionDesc)
+		return nil
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	host := copilotauth.NormalizeHost(enterprise)
+	dc, err := store.RequestDeviceCode(ctx, host)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(
+		w,
+		"Open the URL below in your browser and enter the one-time code:\n  Verification URL: %s\n  One-time code:    %s\n\nWaiting for GitHub authorization...\n",
+		dc.VerificationURI,
+		dc.UserCode,
+	)
+
+	oauthToken, err := store.PollAccessToken(ctx, host, dc)
+	if err != nil {
+		return err
+	}
+	st, err := store.ExchangeToken(ctx, host, oauthToken)
+	if err != nil {
+		return err
+	}
+
+	state := copilotauth.AuthState{
+		GitHubHost:   host,
+		OAuthToken:   oauthToken,
+		CopilotToken: st.Token,
+		APIBaseURL:   st.APIBaseURL,
+		ExpiresAt:    st.ExpiresAt,
+	}
+	if existing, loadErr := store.Load(); loadErr == nil && len(existing.ModelEndpoints) > 0 {
+		state.ModelEndpoints = existing.ModelEndpoints
+	}
+	if err := store.Save(state); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(w, "✓ Signed in to GitHub Copilot (%s)\nRun 'asksh setup' or set `provider = \"copilot\"` in config.toml.\n", host)
+	return nil
+}
+
+func newLLMClient() *llm.Client {
+	return llm.NewClient().WithCopilotAuth(copilotauth.NewDefaultStore())
 }
 
 func writeSetupSuccess(w io.Writer, configPath, userShell string, showShellHint bool) {
@@ -961,7 +1083,11 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 			ep = cfg.ResolveModel(fallbackTarget)
 		}
 	}
-	if strings.TrimSpace(ep.BaseURL) == "" {
+	provider, err := llm.ParseProvider(ep.Provider)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(ep.BaseURL) == "" && provider != llm.ProviderCopilot {
 		return fmt.Errorf(
 			"no base_url configured; run 'asksh setup' or set `base_url` in %s or ASKSH_BASE_URL (or pass --base-url)",
 			paths.DisplayFromHome(configPath),
@@ -1173,7 +1299,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 			Permissions:   permResolver,
 			Skills:        skillReg,
 			ToolRegistry:  toolReg,
-			LLMClient:     llm.NewClient(),
+			LLMClient:     newLLMClient(),
 			SystemContext: sysCtx,
 			HistoryStore:  histStore,
 			SessionStore:  sessStore,
@@ -1235,7 +1361,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		ResumeNotice:    resumeNotice,
 		InitialPrompt:   initialPrompt,
 		ModelOverridden: model != "",
-		LLMClient:       llm.NewClient(),
+		LLMClient:       newLLMClient(),
 		SystemContext:   sysCtx,
 		HistoryStore:    histStore,
 		SessionStore:    sessStore,

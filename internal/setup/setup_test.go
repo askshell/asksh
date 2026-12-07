@@ -9,11 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/rselbach/asksh/internal/config"
+	"github.com/rselbach/asksh/internal/copilotauth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,6 +119,14 @@ func TestWriteConfigRoundTrip(t *testing.T) {
 			},
 			wantKey: "",
 		},
+		"copilot": {
+			res: Result{
+				Provider: "copilot",
+				Model:    "claude-sonnet-4",
+				KeyMode:  KeyModeNone,
+			},
+			wantKey: "",
+		},
 	}
 
 	t.Setenv("TEST_ASKSH_DS_KEY", "troy-key")
@@ -132,6 +143,7 @@ func TestWriteConfigRoundTrip(t *testing.T) {
 
 			cfg, err := config.Load(path)
 			r.NoError(err)
+			r.Equal(tc.res.Provider, cfg.Provider)
 			r.Equal(tc.res.BaseURL, cfg.BaseURL)
 			r.Equal(tc.res.Model, cfg.Model)
 			r.Equal(len(tc.res.Models), len(cfg.Models))
@@ -478,4 +490,152 @@ func TestWizardDeepSeekStaticModels(t *testing.T) {
 	r.Equal("https://api.deepseek.com/v1", cfg.BaseURL)
 	r.Equal("deepseek-4-pro", cfg.Model)
 	r.Equal("DEEPSEEK_API_KEY", cfg.APIKey.Env)
+}
+
+func TestWizardCopilotAuthAndModelFetch(t *testing.T) {
+	r := require.New(t)
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/login/device/code":
+			_, _ = fmt.Fprint(w, `{"device_code":"dc-study","user_code":"TROY-2026","verification_uri":"https://github.com/login/device","expires_in":60,"interval":1}`)
+		case "/login/oauth/access_token":
+			_, _ = fmt.Fprint(w, `{"access_token":"gho_study_room"}`)
+		case "/copilot_internal/v2/token":
+			_, _ = fmt.Fprintf(w, `{"token":"tid=wizard_session","expires_at":%d,"endpoints":{"api":%q}}`, time.Now().Add(time.Hour).Unix(), srvURL)
+		case "/models":
+			r.Equal("Bearer tid=wizard_session", req.Header.Get("Authorization"))
+			_, _ = fmt.Fprint(w, `{"data":[
+				{"id":"claude-sonnet-4","name":"Claude Sonnet 4","model_picker_enabled":true,"capabilities":{"type":"chat"},"supported_endpoints":["/chat/completions"]},
+				{"id":"gpt-5.3-codex","name":"GPT-5.3 Codex","model_picker_enabled":true,"capabilities":{"type":"chat"},"supported_endpoints":["/responses"]}
+			]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	authPath := filepath.Join(tmp, "copilot_auth.json")
+	store := copilotauth.NewStore(authPath).WithBaseURLs(srv.URL, srv.URL)
+
+	m := NewModel(cfgPath)
+	m.copilotStore = store
+
+	// GitHub Copilot is at index 4.
+	for range 4 {
+		m.Update(keySpecial(tea.KeyDown))
+	}
+	_, checkCmd := m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(stepCopilotAuth, m.step)
+	r.True(m.copilotChecking)
+	r.NotNil(checkCmd)
+
+	// Not signed in -> request device code.
+	_, dcCmd := m.Update(checkCmd())
+	r.True(m.copilotRequesting)
+	r.NotNil(dcCmd)
+
+	_, pollCmd := m.Update(dcCmd())
+	r.True(m.copilotPolling)
+	r.Contains(m.View().Content, "https://github.com/login/device")
+	r.Contains(m.View().Content, "TROY-2026")
+	r.NotNil(pollCmd)
+
+	// Poll completes -> fetches Copilot models directly.
+	_, fetchCmd := m.Update(pollCmd())
+	r.Equal(stepModel, m.step)
+	r.True(m.modelsLoading)
+	r.Contains(m.View().Content, "GitHub Copilot")
+	r.NotNil(fetchCmd)
+
+	m.Update(fetchCmd())
+	r.False(m.modelsLoading)
+	r.Len(m.filteredModels, 2)
+	r.Equal(copilotauth.EndpointResponses, store.PreferredEndpoint("gpt-5.3-codex"))
+
+	// Select gpt-5.3-codex -> goes directly to Review (skips API key step).
+	m.Update(keySpecial(tea.KeyDown))
+	m.Update(keySpecial(tea.KeyEnter))
+	r.Equal(stepReview, m.step)
+	view := m.View().Content
+	r.Contains(view, "GitHub Copilot")
+	r.Contains(view, "gpt-5.3-codex")
+	r.Contains(view, "GitHub OAuth")
+	r.NotContains(view, "Base URL")
+
+	// [t] tests Copilot connection cleanly.
+	_, testCmd := m.Update(keyRune('t'))
+	r.True(m.testingConn)
+	r.NotNil(testCmd)
+	m.Update(testCmd())
+	r.False(m.testingConn)
+	r.True(m.testDone)
+	r.NoError(m.testErr)
+
+	// Save writes provider = "copilot" without base_url or api_key.
+	_, quitCmd := m.Update(keySpecial(tea.KeyEnter))
+	r.NotNil(quitCmd)
+	r.True(m.Result().Saved)
+
+	cfg, err := config.Load(cfgPath)
+	r.NoError(err)
+	r.Equal("copilot", cfg.Provider)
+	r.Empty(cfg.BaseURL)
+	r.Equal("gpt-5.3-codex", cfg.Model)
+	r.False(cfg.APIKey.IsSet())
+}
+
+func TestWizardCopilotAuthCancel(t *testing.T) {
+	r := require.New(t)
+	var canceled atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/login/device/code":
+			_, _ = fmt.Fprint(w, `{"device_code":"dc-cancel","user_code":"ABED-0000","verification_uri":"https://github.com/login/device","expires_in":60,"interval":1}`)
+		case "/login/oauth/access_token":
+			_, _ = fmt.Fprint(w, `{"error":"authorization_pending"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	store := copilotauth.NewStore(filepath.Join(tmp, "copilot_auth.json")).WithBaseURLs(srv.URL, srv.URL)
+	m := NewModel(filepath.Join(tmp, "config.toml"))
+	m.copilotStore = store
+
+	for range 4 {
+		m.Update(keySpecial(tea.KeyDown))
+	}
+	_, checkCmd := m.Update(keySpecial(tea.KeyEnter))
+	_, dcCmd := m.Update(checkCmd())
+	_, pollCmd := m.Update(dcCmd())
+	r.Equal(stepCopilotAuth, m.step)
+	r.NotNil(m.copilotCtx)
+
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- pollCmd()
+		canceled.Store(true)
+	}()
+
+	// Pressing Esc cancels active polling context and returns to stepProvider.
+	m.Update(keySpecial(tea.KeyEsc))
+	r.Equal(stepProvider, m.step)
+
+	select {
+	case msg := <-done:
+		authMsg, ok := msg.(copilotAuthDoneMsg)
+		r.True(ok)
+		r.Error(authMsg.err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("polling goroutine did not exit after Esc cancellation")
+	}
+	r.Eventually(canceled.Load, time.Second, 10*time.Millisecond)
 }

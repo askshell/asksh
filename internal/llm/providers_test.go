@@ -27,6 +27,10 @@ func TestParseAndInferProvider(t *testing.T) {
 		"claude alias":             {raw: "claude", want: ProviderAnthropic},
 		"gemini":                   {raw: "gemini", want: ProviderGemini},
 		"google alias":             {raw: "Google", want: ProviderGemini},
+		"openai responses":         {raw: "openai-responses", want: ProviderOpenAIResponses},
+		"responses alias":          {raw: "responses", want: ProviderOpenAIResponses},
+		"copilot":                  {raw: "copilot", want: ProviderCopilot},
+		"github-copilot alias":     {raw: "github-copilot", want: ProviderCopilot},
 		"unknown errors":           {raw: "inspector-spacetime", wantErr: true},
 	}
 	for name, tc := range parseTests {
@@ -56,6 +60,11 @@ func TestParseAndInferProvider(t *testing.T) {
 			model:   "custom-alias",
 			baseURL: "https://generativelanguage.googleapis.com/v1beta",
 			want:    ProviderGemini,
+		},
+		"copilot url": {
+			model:   "claude-sonnet-4",
+			baseURL: "https://api.githubcopilot.com",
+			want:    ProviderCopilot,
 		},
 		"openrouter anthropic keeps openai": {
 			model:   "anthropic/claude-sonnet-4",
@@ -138,6 +147,28 @@ func TestProviderURLs(t *testing.T) {
 		t.Run("gemini/"+name, func(t *testing.T) {
 			r := require.New(t)
 			got, err := GeminiStreamURL(tc.base, tc.model)
+			if tc.wantErr {
+				r.Error(err)
+				return
+			}
+			r.NoError(err)
+			r.Equal(tc.want, got)
+		})
+	}
+
+	responsesTests := map[string]struct {
+		base    string
+		want    string
+		wantErr bool
+	}{
+		"appends responses":     {base: "https://api.openai.com/v1", want: "https://api.openai.com/v1/responses"},
+		"preserves responses":   {base: "https://api.githubcopilot.com/responses/", want: "https://api.githubcopilot.com/responses"},
+		"empty base_url errors": {base: "", wantErr: true},
+	}
+	for name, tc := range responsesTests {
+		t.Run("responses/"+name, func(t *testing.T) {
+			r := require.New(t)
+			got, err := ResponsesURL(tc.base)
 			if tc.wantErr {
 				r.Error(err)
 				return
@@ -618,4 +649,123 @@ func TestEstimateCostUSD(t *testing.T) {
 			r.InDelta(tc.want, EstimateCostUSD(tc.model, tc.usage), 1e-9)
 		})
 	}
+}
+
+func TestStreamResponsesTextToolCallsAndUsage(t *testing.T) {
+	r := require.New(t)
+
+	var gotPath string
+	var gotAuth string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotPath = req.URL.Path
+		gotAuth = req.Header.Get("Authorization")
+		raw, _ := io.ReadAll(req.Body)
+		r.NoError(json.Unmarshal(raw, &gotBody))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"Six seasons \"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"and a movie.\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"Six seasons and a movie.\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_abed\",\"name\":\"suggest_command\",\"arguments\":\"\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"ls\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_1\",\"delta\":\" -la\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"output_tokens\":80,\"input_tokens_details\":{\"cached_tokens\":100}}}}\n\n")
+	}))
+	defer srv.Close()
+
+	req := ChatRequest{
+		Messages: []Message{
+			{Role: "system", Content: "You are asksh at Greendale."},
+			{Role: "user", Content: "check files"},
+			{
+				Role: "assistant",
+				ToolCalls: []ToolCall{{
+					ID:       "call_prev",
+					Type:     "function",
+					Function: ToolCallFunction{Name: "read_file", Arguments: `{"file_path":"study.txt"}`},
+				}},
+			},
+			{Role: "tool", ToolCallID: "call_prev", Content: "dean pelton notes"},
+		},
+		Tools: ToolDefinitions(config.Capabilities{}, false, false),
+	}
+
+	var text string
+	var calls []ToolCall
+	var gotUsage *Usage
+	var done bool
+
+	client := NewClient()
+	err := client.StreamChat(context.Background(), config.ResolvedEndpoint{
+		Provider: "openai-responses",
+		Model:    "gpt-5",
+		BaseURL:  srv.URL + "/v1",
+	}, "sk-troy", req, func(ev StreamEvent) {
+		switch ev.Kind {
+		case EventTextDelta:
+			text += ev.Text
+		case EventToolCallsReady:
+			calls = ev.ToolCalls
+		case EventUsage:
+			gotUsage = ev.Usage
+		case EventDone:
+			done = true
+		}
+	})
+
+	r.NoError(err)
+	r.True(done)
+	r.Equal("/v1/responses", gotPath)
+	r.Equal("Bearer sk-troy", gotAuth)
+	r.Equal("You are asksh at Greendale.", gotBody["instructions"])
+	r.Equal(false, gotBody["store"])
+	r.Equal(true, gotBody["stream"])
+
+	input := gotBody["input"].([]any)
+	r.Len(input, 3)
+	r.Equal("message", input[0].(map[string]any)["type"])
+	r.Equal("function_call", input[1].(map[string]any)["type"])
+	r.Equal("call_prev", input[1].(map[string]any)["call_id"])
+	r.Equal("function_call_output", input[2].(map[string]any)["type"])
+	r.Equal("dean pelton notes", input[2].(map[string]any)["output"])
+
+	tools := gotBody["tools"].([]any)
+	r.NotEmpty(tools)
+	firstTool := tools[0].(map[string]any)
+	r.Equal("function", firstTool["type"])
+	r.NotEmpty(firstTool["name"])
+	r.NotContains(firstTool, "function")
+	r.NotContains(firstTool, "strict")
+
+	r.Equal("Six seasons and a movie.", text)
+	r.Len(calls, 1)
+	r.Equal("call_abed", calls[0].ID)
+	r.Equal("suggest_command", calls[0].Function.Name)
+	r.JSONEq(`{"command":"ls -la","danger":"low","confidence":"high"}`, calls[0].Function.Arguments)
+	r.NotNil(gotUsage)
+	r.Equal(500, gotUsage.PromptTokens)
+	r.Equal(80, gotUsage.CompletionTokens)
+	r.Equal(100, gotUsage.CachedTokens)
+	r.Greater(gotUsage.EstimatedCostUSD, 0.0)
+}
+
+func TestStreamResponsesFailedEvent(t *testing.T) {
+	r := require.New(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"darkest timeline\"}}}\n\n")
+	}))
+	defer srv.Close()
+
+	err := StreamResponses(context.Background(), srv.Client(), config.ResolvedEndpoint{
+		Model:   "gpt-5",
+		BaseURL: srv.URL,
+	}, "sk-test", ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	}, nil)
+	r.Error(err)
+	r.Contains(err.Error(), "darkest timeline")
 }

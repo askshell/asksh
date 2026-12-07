@@ -16,12 +16,22 @@ Runs the interactive configuration wizard and writes `config.toml` atomically wi
 | `OpenCode Go` | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_API_KEY` | Filters out `*-free` entries |
 | `OpenCode Zen` | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | Filters out `*-free` entries |
 | `DeepSeek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | Uses static presets `deepseek-flash` and `deepseek-4-pro` |
-| `Ollama (local)` | `http://localhost:11434/v1` | None | Skips API key configuration by default |
+| `GitHub Copilot` | Dynamic via OAuth | None | Authenticates via GitHub Device Flow and fetches models from `/models` |
 | `Custom URL` | Prompted | `OPENAI_API_KEY` | Accepts any `http://` or `https://` endpoint |
 
-On the review screen, press `t` to test endpoint reachability (`GET /models`, falling back on HTTP 404/405 to `POST /chat/completions` with `max_tokens: 1`, 10-second timeout).
+On the review screen, press `t` to test endpoint reachability (`GET /models`, falling back on HTTP 404/405 to `POST /chat/completions` with `max_tokens: 1`, 10-second timeout; or Copilot token/model discovery for GitHub Copilot).
 
 After saving, `asksh setup` prints the shell hook line for your shell unless `ASKSH_FROM_INSTALLER` is set.
+
+## `asksh auth copilot [--enterprise <host>] [--status] [--logout]`
+
+Authenticates with GitHub Copilot via the OAuth Device Flow and caches credentials in `~/.local/share/asksh/copilot_auth.json` (`0600` permissions).
+
+| Flag | Type | Description |
+|---|---|---|
+| `--enterprise` | `string` | GitHub Enterprise host (for example `company.ghe.com`, defaults to `github.com`) |
+| `--status` | `bool` | Show signed-in host, API endpoint, and cached session status |
+| `--logout` | `bool` | Remove cached Copilot credentials |
 
 ## `asksh init <zsh|bash|fish>`
 

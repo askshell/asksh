@@ -29,12 +29,12 @@ If you skipped the wizard during installation, or want to reconfigure later, run
 asksh setup
 ```
 
-The wizard lets you choose a preset (`OpenRouter`, `OpenCode Go`, `OpenCode Zen`, `DeepSeek`, `Ollama (local)`, or `Custom URL`), pick a model, and choose how to supply your API key (environment variable, subprocess command such as `op read ...`, literal string, or none for local Ollama).
+The wizard lets you choose a preset (`OpenRouter`, `OpenCode Go`, `OpenCode Zen`, `DeepSeek`, `GitHub Copilot`, or `Custom URL`), pick a model, and choose how to supply your API key (environment variable, subprocess command such as `op read ...`, literal string, or none for unauthenticated endpoints).
 
 On the review screen, press `t` to run a live connection test, then press ++enter++ to write `~/.config/asksh/config.toml` with `0600` permissions.
 
 !!! note "Anthropic and Gemini endpoints"
-    The setup wizard targets OpenAI-compatible endpoints. To use the native Anthropic Messages API or native Gemini API instead, set `provider = "anthropic"` or `provider = "gemini"` in `~/.config/asksh/config.toml`. See [Config](../configuration/config.md#providers).
+    The setup wizard targets OpenAI-compatible endpoints and GitHub Copilot. To use the native Anthropic Messages API or native Gemini API instead, set `provider = "anthropic"` or `provider = "gemini"` in `~/.config/asksh/config.toml`. See [Config](../configuration/config.md#providers).
 
 ## 3. Load the shell integration
 

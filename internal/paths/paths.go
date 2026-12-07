@@ -101,6 +101,11 @@ func UpdateCheckFile() string {
 	return filepath.Join(DataDir(), "update.json")
 }
 
+// CopilotAuthFile returns the path to the cached GitHub Copilot OAuth and session token file.
+func CopilotAuthFile() string {
+	return filepath.Join(DataDir(), "copilot_auth.json")
+}
+
 // DaemonSocketPath returns the Unix domain socket path for askshd.
 // If the path under DataDir exceeds 96 bytes (Unix sun_path limit), it falls back to /tmp/askshd-<uid>.sock.
 func DaemonSocketPath() string {
