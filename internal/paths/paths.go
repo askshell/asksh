@@ -2,7 +2,6 @@
 package paths
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,26 +103,6 @@ func UpdateCheckFile() string {
 // CopilotAuthFile returns the path to the cached GitHub Copilot OAuth and session token file.
 func CopilotAuthFile() string {
 	return filepath.Join(DataDir(), "copilot_auth.json")
-}
-
-// DaemonSocketPath returns the Unix domain socket path for askshd.
-// If the path under DataDir exceeds 96 bytes (Unix sun_path limit), it falls back to /tmp/askshd-<uid>.sock.
-func DaemonSocketPath() string {
-	p := filepath.Join(DataDir(), "askshd.sock")
-	if len(p) > 96 {
-		return fmt.Sprintf("/tmp/askshd-%d.sock", os.Getuid())
-	}
-	return p
-}
-
-// DaemonPIDPath returns the path to the askshd PID file.
-func DaemonPIDPath() string {
-	return filepath.Join(DataDir(), "askshd.pid")
-}
-
-// JobsDir returns the directory where askshd persists background and watch jobs.
-func JobsDir() string {
-	return filepath.Join(DataDir(), "jobs")
 }
 
 // ExpandPath expands leading ~ and environment variables ($VAR / ${VAR}) in raw.

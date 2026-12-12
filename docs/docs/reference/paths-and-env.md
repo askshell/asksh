@@ -22,13 +22,10 @@
 
 | Path | Purpose |
 |---|---|
-| `sessions.db` | SQLite WAL database for sessions, events, FTS5 search index, telemetry, and usage |
+| `sessions.db` | Local SQLite database for sessions, command history, search and usage |
 | `snapshots/<session-id>/` | Pre-edit file backups and `manifest.json` for `undo` and `diff` |
 | `asksh.log` | Debug log written when `-v`/`--verbose` or `ASKSH_LOG` is set |
 | `update.json` | Cached latest release tag and check timestamp (24-hour TTL) |
-| `askshd.sock` | `askshd` Unix domain socket (falls back to `/tmp/askshd-<uid>.sock` if path length exceeds 96 bytes) |
-| `askshd.pid` | Running `askshd` process ID |
-| `jobs/<job-id>.json` | Persisted `askshd` background and watch job state |
 | `copilot_auth.json` | Cached GitHub Copilot OAuth token, short-lived session token, and model endpoint hints (`0600`) |
 
 ### Project-local files

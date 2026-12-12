@@ -175,7 +175,7 @@ func TestExchangeTokenAndResolveCaching(t *testing.T) {
 	r.Equal(int32(2), exchangeCalls.Load())
 
 	// forceRefresh refreshes even when not near expiry.
-	tok, base, err = store.Resolve(context.Background(), "", "", true)
+	tok, _, err = store.Resolve(context.Background(), "", "", true)
 	r.NoError(err)
 	r.Equal("tid=refreshed", tok)
 	r.Equal(int32(3), exchangeCalls.Load())

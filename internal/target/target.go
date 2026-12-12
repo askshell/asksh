@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,14 +16,10 @@ import (
 )
 
 const (
-	defaultShellTimeoutSecs = 30
-	maxShellTimeoutSecs     = 600
-	defaultFileReadLines    = 100
-	maxFileReadLines        = 1000
-	maxFileReadBytes        = 100_000
-	maxWritePreviewLines    = 12
-	maxPreviewLines         = 10
-	maxStructuredOutputSize = 2_000_000
+	defaultFileReadLines = 100
+	maxFileReadLines     = 1000
+	maxFileReadBytes     = 100_000
+	maxWritePreviewLines = 12
 
 	markerMissing    = "__ASKSH_MISSING__"
 	markerUnreadable = "__ASKSH_UNREADABLE__"
@@ -35,8 +30,6 @@ const (
 	markerCreated    = "__ASKSH_CREATED__"
 	markerOverwrote  = "__ASKSH_OVERWROTE__"
 )
-
-var ansiEscRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
 
 // Kind identifies the transport backend for a Target.
 type Kind string
@@ -230,14 +223,7 @@ func remoteExec(
 	call tools.ShellCall,
 	onPreview func([]string),
 ) tools.Outcome {
-	timeoutSecs := call.TimeoutSecs
-	if timeoutSecs <= 0 {
-		timeoutSecs = defaultShellTimeoutSecs
-	}
-	if timeoutSecs > maxShellTimeoutSecs {
-		timeoutSecs = maxShellTimeoutSecs
-	}
-
+	timeoutSecs := call.TimeoutSeconds()
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
 	defer cancel()
 
@@ -248,17 +234,8 @@ func remoteExec(
 	stdout, stderr, exitCode, err := resolveRunner(runner)(runCtx, bin, args, "")
 	duration := time.Since(start)
 
-	stdoutText := cleanOutput(stdout)
-	stderrText := cleanOutput(stderr)
-	previewLines := tailPreviewLines(stdoutText, stderrText, maxPreviewLines)
-	if onPreview != nil {
-		onPreview(previewLines)
-	}
-
-	interrupted := false
 	interruptNote := ""
 	if runCtx.Err() != nil {
-		interrupted = true
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			interruptNote = fmt.Sprintf("[Timed out after %ds]", timeoutSecs)
 		} else {
@@ -266,36 +243,23 @@ func remoteExec(
 		}
 	}
 
-	if err != nil && !interrupted {
+	code := &exitCode
+	if interruptNote != "" && exitCode == 0 {
+		code = nil
+	}
+	out := tools.ShellOutcome(stdout, stderr, code, duration, interruptNote, nil)
+	if onPreview != nil {
+		onPreview(out.ShellPreview)
+	}
+	if err != nil && interruptNote == "" {
 		msg := fmt.Sprintf("Failed to execute remote command: %v", err)
-		if stderrText != "" {
-			msg += "\n\nstderr:\n" + stderrText
+		if out.Stderr != "" {
+			msg += "\n\nstderr:\n" + out.Stderr
 		}
 		return tools.Outcome{Content: msg, IsError: true}
 	}
 
-	var parts []string
-	var codePtr *int
-	if !interrupted || exitCode != 0 {
-		code := exitCode
-		codePtr = &code
-		parts = append(parts, fmt.Sprintf("Exit code: %d", code))
-	}
-	parts = append(parts, fmt.Sprintf("Duration: %dms", duration.Milliseconds()))
-	parts = append(parts, formatStreamSection("stdout", stdoutText))
-	parts = append(parts, formatStreamSection("stderr", stderrText))
-	if interrupted && interruptNote != "" {
-		parts = append(parts, interruptNote)
-	}
-
-	isErr := interrupted || exitCode != 0
-	return tools.Outcome{
-		Content:      strings.Join(parts, "\n\n"),
-		IsError:      isErr,
-		ShellPreview: previewLines,
-		ExitCode:     codePtr,
-		Interrupted:  interruptNote,
-	}
+	return out
 }
 
 func buildRemoteExecScript(call tools.ShellCall) string {
@@ -307,13 +271,6 @@ func buildRemoteExecScript(call tools.ShellCall) string {
 		return "cd " + shellQuote(dir) + " || exit $?\n" + cmd
 	}
 	return cmd
-}
-
-func formatStreamSection(name, text string) string {
-	if text == "" {
-		return name + ": (empty)"
-	}
-	return name + ":\n" + text
 }
 
 func remoteReadFile(
@@ -355,7 +312,7 @@ func remoteReadFile(
 		return tools.Outcome{Content: fmt.Sprintf("Error reading remote file %s: %v", cleanPath, err), IsError: true}
 	}
 	if exitCode != 0 {
-		errText := strings.TrimSpace(cleanOutput(stderr))
+		errText := strings.TrimSpace(tools.CleanOutput(stderr))
 		if errText == "" {
 			errText = fmt.Sprintf("exit code %d", exitCode)
 		}
@@ -440,7 +397,7 @@ func remoteWriteFile(
 		return tools.Outcome{Content: fmt.Sprintf("Error writing remote file %s: %v", cleanPath, err), IsError: true}
 	}
 	if exitCode != 0 {
-		errText := strings.TrimSpace(cleanOutput(stderr))
+		errText := strings.TrimSpace(tools.CleanOutput(stderr))
 		if errText == "" {
 			errText = fmt.Sprintf("exit code %d", exitCode)
 		}
@@ -482,37 +439,4 @@ func splitLinesForPreview(content string) []string {
 	}
 	trimmed := strings.TrimSuffix(content, "\n")
 	return strings.Split(trimmed, "\n")
-}
-
-func cleanOutput(raw string) string {
-	stripped := ansiEscRe.ReplaceAllString(raw, "")
-	stripped = strings.ReplaceAll(stripped, "\r\n", "\n")
-	if len(stripped) > maxStructuredOutputSize {
-		stripped = stripped[len(stripped)-maxStructuredOutputSize:]
-	}
-	return strings.TrimRight(stripped, "\n")
-}
-
-func tailPreviewLines(stdoutText, stderrText string, limit int) []string {
-	var lines []string
-	for _, chunk := range []string{stdoutText, stderrText} {
-		if chunk == "" {
-			continue
-		}
-		for _, line := range strings.Split(chunk, "\n") {
-			// Handle carriage-return progress overwrites by keeping the final segment.
-			if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
-				line = line[idx+1:]
-			}
-			line = strings.TrimRight(line, " \t")
-			lines = append(lines, line)
-		}
-	}
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
-	}
-	return lines
 }

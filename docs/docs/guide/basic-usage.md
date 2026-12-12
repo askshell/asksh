@@ -14,21 +14,18 @@ Press ++shift+enter++ or ++ctrl+j++ inside the input box to insert a newline, an
 
 ## Acting on a suggested command
 
-When the model calls `suggest_command`, `asksh` shows the command, a short explanation, its confidence level, and its danger rating (`low`, `medium`, or `high`).
+With the shell shortcut, press ++tab++ to edit a local command or ++enter++ to run it. Type a follow-up to refine the answer. Press ++escape++ to restore the original shell line.
 
-- **Run it**: clear or leave the input box empty and press ++enter++. When launched through the shell hook, `asksh` puts the command on your shell line and executes it.
-- **Edit it first**: leave the input box empty and press ++tab++. `asksh` places the command on your shell line without running it.
-- **Refine it**: type follow-up instructions in the input box and press ++enter++.
-- **Cancel**: press ++escape++ to exit and restore whatever buffer you had before pressing ++question++ or ++alt+question++.
+When you launch `asksh "your prompt"` directly, ++enter++ prints the suggestion. Remote suggestions stay out of your local shell. If the latest answer contains no command, pressing ++enter++ on empty input does nothing.
 
 ## Danger ratings and dry-run checks
 
 Every suggested command is checked locally with a Bash AST preflight analyzer (`internal/permissions/preflight.go`). The analyzer can raise a command's danger rating to `medium` or `high` (for example for `rm -rf`, `git reset --hard`, `kubectl delete`, or piped `curl ... | sh`), and never lowers a rating set by the model.
 
-When a suggested command is rated `medium` or `high`:
+When a local suggestion is rated `medium` or `high`, you can try it before running it.
 
-- Pressing ++enter++ on an empty input box arms a confirmation prompt that lasts **5 seconds**. Press ++enter++ again within 5 seconds to execute, or type any character or press ++escape++ to disarm.
-- Pressing `s` on an empty input box runs the command inside an ephemeral [dry-run sandbox](targets-and-sandbox.md#dry-run-sandbox) and prints the exit code, modified files, and output in the conversation before you decide whether to run it for real.
+- With the shell shortcut, pressing ++enter++ on empty input arms a confirmation prompt that lasts **5 seconds**. Press ++enter++ again within 5 seconds to execute, or type any character or press ++escape++ to disarm.
+- Pressing ++alt+s++ on empty input runs the command inside an ephemeral [dry-run sandbox](targets-and-sandbox.md#dry-run-sandbox) and prints the exit code, modified files, and output in the conversation before you decide whether to run it for real.
 
 ## Fixing failed commands
 

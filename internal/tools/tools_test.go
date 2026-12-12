@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,4 +104,28 @@ func TestExecuteShellStreamingAndTimeout(t *testing.T) {
 	}, nil)
 	r.True(cancelled.IsError)
 	r.Contains(cancelled.Content, "Interrupted by user")
+}
+
+func TestShellOutputAndCancellation(t *testing.T) {
+	r := require.New(t)
+	work := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	out := ExecuteShellStreaming(ctx, ShellCall{Command: "echo Troy > study.txt", Dir: work}, nil)
+	r.True(out.IsError)
+	r.Nil(out.ExitCode)
+	r.NoFileExists(filepath.Join(work, "study.txt"))
+
+	var last []string
+	out = ExecuteShellStreaming(t.Context(), ShellCall{
+		Command: `i=0; while [ "$i" -lt 10000 ]; do echo Troy; echo Abed >&2; i=$((i+1)); done`,
+		Dir:     work,
+	}, func(lines []string) { last = lines })
+	r.False(out.IsError)
+	r.Equal(10000, strings.Count(out.Stdout, "Troy"))
+	r.Equal(10000, strings.Count(out.Stderr, "Abed"))
+	r.NotContains(out.Stdout, "Abed")
+	r.NotContains(out.Stderr, "Troy")
+	r.Len(last, maxPreviewLines)
+	r.Equal(out.ShellPreview, last)
 }

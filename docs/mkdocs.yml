@@ -83,7 +83,6 @@ nav:
       - Headless and pipe mode: guide/headless-and-pipes.md
       - Targets and dry-run sandbox: guide/targets-and-sandbox.md
       - Runbooks, skills, and memory: guide/runbooks-skills-memory.md
-      - Background daemon: guide/daemon.md
       - MCP servers: guide/mcp.md
   - Supported platforms: support.md
   - Configuration:
@@ -94,7 +93,6 @@ nav:
       - inline and fix: reference/inline.md
       - setup, init, update, and version: reference/setup-and-init.md
       - sessions, search, export, stats, undo, diff, and record: reference/sessions.md
-      - daemon, bg, watch, jobs, and prompt: reference/daemon.md
       - run, runbooks, and memory: reference/runbooks-and-memory.md
       - dry-run: reference/dry-run.md
       - Paths and environment variables: reference/paths-and-env.md

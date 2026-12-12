@@ -55,6 +55,7 @@ deny = ["Shell(rm)"]
 	r.Equal(Allow, res.Check(Request{Kind: ToolShell, Command: "git add . && npm test"}))
 	r.Equal(Deny, res.Check(Request{Kind: ToolShell, Command: "git add . && rm -rf /"}))
 	r.Equal(Deny, res.Check(Request{Kind: ToolShell, Command: "echo $(rm -rf /tmp/x)"}))
+	r.Equal(Deny, res.Check(Request{Kind: ToolShell, Command: "TROY=$(rm notes) ls", LLMDanger: "low", AutoApproveRisk: "low"}))
 	r.Equal(Ask, res.Check(Request{Kind: ToolShell, Command: "git status > ~/.bashrc"}))
 	r.Equal(Ask, res.Check(Request{Kind: ToolShell, Command: "git status && ("}))
 }

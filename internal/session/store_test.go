@@ -12,8 +12,13 @@ import (
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
+	return openTestStoreAt(t, filepath.Join(t.TempDir(), "sessions.db"))
+}
+
+func openTestStoreAt(t *testing.T, path string) *Store {
+	t.Helper()
 	r := require.New(t)
-	store, err := Open(filepath.Join(t.TempDir(), "sessions.db"))
+	store, err := Open(path)
 	r.NoError(err)
 	t.Cleanup(func() {
 		r.NoError(store.Close())

@@ -51,6 +51,18 @@ type Store struct {
 
 // Open opens (and migrates) the SQLite database at dbPath.
 func Open(dbPath string) (*Store, error) {
+	db, err := openDB(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func openDB(dbPath string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("creating session dir: %w", err)
 	}
@@ -58,31 +70,17 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening sqlite %s: %w", dbPath, err)
 	}
-	// Single connection keeps SQLite WAL writes serialized cleanly in-process.
 	db.SetMaxOpenConns(1)
-
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=2000;",
-		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("configuring sqlite (%s): %w", p, err)
-		}
-	}
-
-	if err := migrate(db); err != nil {
+	if _, err := db.Exec("PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON;"); err != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, fmt.Errorf("configuring sqlite: %w", err)
 	}
-
-	return &Store{db: db}, nil
+	return db, nil
 }
 
 func migrate(db *sql.DB) error {
 	const schema = `
+PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	cwd TEXT NOT NULL,

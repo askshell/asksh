@@ -36,68 +36,63 @@ func setupGreendaleDir(t *testing.T) string {
 	return dir
 }
 
+// Exercise the copy, diff and process code even on hosts without a sandbox.
+func runInCopy(ctx context.Context, command string, opts Options) (DryRunResult, error) {
+	env := runtimeEnv{
+		goos:     "darwin",
+		lookPath: func(name string) (string, error) { return name, nil },
+		runCmd: func(ctx context.Context, dir, _ string, args []string) (cmdOutcome, error) {
+			return runProcess(ctx, dir, args[2], args[3:])
+		},
+	}
+	return runDryRunWithEnv(ctx, command, opts, env)
+}
+
 func TestRunDryRunMutationsAndIsolation(t *testing.T) {
 	r := require.New(t)
 	workDir := setupGreendaleDir(t)
 
 	cases := map[string]struct {
 		command      string
-		disableOSBox bool
 		wantExitCode int
 		wantModified []string
 		wantStdout   string
-		wantDegraded bool
-		wantKind     string
 	}{
 		"create modify and delete without touching source": {
 			command:      "printf 'Jeff Winger\\n' > jeff.txt && printf 'Troy \"Butt Soup\" Barnes\\n' > troy.txt && rm studyroom/roster.txt && printf 'cool cool cool\\n'",
-			disableOSBox: true,
 			wantExitCode: 0,
 			wantModified: []string{"jeff.txt", "studyroom/roster.txt", "troy.txt"},
 			wantStdout:   "cool cool cool\n",
-			wantDegraded: true,
-			wantKind:     sandboxKindTempdir,
 		},
 		"unchanged rewrite reports no modified files": {
 			command:      "printf 'Troy Barnes\\n' > troy.txt",
-			disableOSBox: true,
 			wantExitCode: 0,
 			wantModified: nil,
-			wantDegraded: true,
-			wantKind:     sandboxKindTempdir,
 		},
 		"excluded dirs and symlinks are not copied": {
 			command:      "test ! -e .git && test ! -e .jj && test ! -e node_modules && test ! -e troy-link.txt && printf 'isolated\\n'",
-			disableOSBox: true,
 			wantExitCode: 0,
 			wantModified: nil,
 			wantStdout:   "isolated\n",
-			wantDegraded: true,
-			wantKind:     sandboxKindTempdir,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
-			res, err := RunDryRunWithOptions(context.Background(), tc.command, Options{
-				WorkingDir:   workDir,
-				UserShell:    "sh",
-				DisableOSBox: tc.disableOSBox,
+			res, err := runInCopy(context.Background(), tc.command, Options{
+				WorkingDir: workDir,
+				UserShell:  "sh",
 			})
 			r.NoError(err)
 			r.Equal(tc.command, res.Command)
 			r.Equal(tc.wantExitCode, res.ExitCode)
 			r.Equal(tc.wantModified, res.ModifiedFiles)
-			r.Equal(tc.wantDegraded, res.Degraded)
-			r.Equal(tc.wantKind, res.SandboxKind)
+
 			if tc.wantStdout != "" {
 				r.Equal(tc.wantStdout, res.Stdout)
 			}
 			r.GreaterOrEqual(res.Duration, time.Duration(0))
-			if tc.wantDegraded {
-				r.NotEmpty(res.Note)
-			}
 		})
 	}
 
@@ -119,8 +114,11 @@ func TestRunDryRunDefaultEntryPoint(t *testing.T) {
 	workDir := setupGreendaleDir(t)
 
 	res, err := RunDryRun(context.Background(), "printf 'Greendale\\n' > dean.txt && cat troy.txt", workDir, "sh")
+	if runtime.GOOS == "linux" && err != nil && strings.Contains(err.Error(), "bwrap not found") {
+		t.Skip(err)
+	}
 	r.NoError(err)
-	r.Equal(0, res.ExitCode)
+	r.Equal(0, res.ExitCode, res.Stderr)
 	r.Equal("Troy Barnes\n", res.Stdout)
 	r.Equal([]string{"dean.txt"}, res.ModifiedFiles)
 
@@ -150,9 +148,8 @@ func TestRunDryRunExitCodesAndStreams(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
-			res, err := RunDryRunWithOptions(context.Background(), tc.command, Options{
-				UserShell:    "sh",
-				DisableOSBox: true,
+			res, err := runInCopy(context.Background(), tc.command, Options{
+				UserShell: "sh",
 			})
 			r.NoError(err)
 			r.Equal(tc.wantExitCode, res.ExitCode)
@@ -169,15 +166,12 @@ func TestRunDryRunExitCodesAndStreams(t *testing.T) {
 func TestRunDryRunTimeoutAndCancel(t *testing.T) {
 	t.Run("timeout exceeded", func(t *testing.T) {
 		r := require.New(t)
-		res, err := RunDryRunWithOptions(context.Background(), "printf 'starting\\n'; sleep 10", Options{
-			UserShell:    "sh",
-			Timeout:      120 * time.Millisecond,
-			DisableOSBox: true,
+		res, err := runInCopy(context.Background(), "printf 'starting\\n'; sleep 10", Options{
+			UserShell: "sh",
+			Timeout:   120 * time.Millisecond,
 		})
 		r.ErrorIs(err, context.DeadlineExceeded)
 		r.Contains(res.Note, "timed out")
-		r.Equal(sandboxKindTempdir, res.SandboxKind)
-		r.True(res.Degraded)
 	})
 
 	t.Run("parent context cancelled", func(t *testing.T) {
@@ -185,10 +179,9 @@ func TestRunDryRunTimeoutAndCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(100*time.Millisecond, cancel)
 
-		res, err := RunDryRunWithOptions(ctx, "sleep 10", Options{
-			UserShell:    "sh",
-			Timeout:      5 * time.Second,
-			DisableOSBox: true,
+		res, err := runInCopy(ctx, "sleep 10", Options{
+			UserShell: "sh",
+			Timeout:   5 * time.Second,
 		})
 		r.ErrorIs(err, context.Canceled)
 		r.Contains(res.Note, "interrupted")
@@ -198,13 +191,13 @@ func TestRunDryRunTimeoutAndCancel(t *testing.T) {
 func TestRunDryRunValidationAndCopyCaps(t *testing.T) {
 	t.Run("empty command errors", func(t *testing.T) {
 		r := require.New(t)
-		_, err := RunDryRunWithOptions(context.Background(), "   ", Options{})
+		_, err := runInCopy(context.Background(), "   ", Options{})
 		r.Error(err)
 	})
 
 	t.Run("missing working dir errors", func(t *testing.T) {
 		r := require.New(t)
-		_, err := RunDryRunWithOptions(context.Background(), "echo hi", Options{
+		_, err := runInCopy(context.Background(), "echo hi", Options{
 			WorkingDir: filepath.Join(t.TempDir(), "missing"),
 		})
 		r.Error(err)
@@ -218,10 +211,9 @@ func TestRunDryRunValidationAndCopyCaps(t *testing.T) {
 		}
 		r.NoError(os.WriteFile(filepath.Join(workDir, "large.bin"), make([]byte, 1024), 0o644))
 
-		res, err := RunDryRunWithOptions(context.Background(), "ls -1 | wc -l | tr -d ' '", Options{
+		res, err := runInCopy(context.Background(), "ls -1 | wc -l | tr -d ' '", Options{
 			WorkingDir:   workDir,
 			UserShell:    "sh",
-			DisableOSBox: true,
 			MaxCopyFiles: 3,
 			MaxCopyBytes: 100,
 		})
@@ -244,12 +236,12 @@ func TestSelectBackend(t *testing.T) {
 	none := func(string) (string, error) { return "", errors.New("not found") }
 
 	cases := map[string]struct {
-		goos         string
-		disableOSBox bool
-		lookPath     func(string) (string, error)
-		wantKind     string
-		wantBin      string
-		wantNote     string
+		goos string
+
+		lookPath  func(string) (string, error)
+		wantKind  string
+		wantBin   string
+		wantError string
 	}{
 		"darwin seatbelt available": {
 			goos:     "darwin",
@@ -258,10 +250,9 @@ func TestSelectBackend(t *testing.T) {
 			wantBin:  "/usr/bin/sandbox-exec",
 		},
 		"darwin sandbox-exec missing": {
-			goos:     "darwin",
-			lookPath: none,
-			wantKind: sandboxKindTempdir,
-			wantNote: "sandbox-exec not found",
+			goos:      "darwin",
+			lookPath:  none,
+			wantError: "sandbox-exec not found",
 		},
 		"linux bwrap available": {
 			goos:     "linux",
@@ -270,23 +261,14 @@ func TestSelectBackend(t *testing.T) {
 			wantBin:  "/usr/bin/bwrap",
 		},
 		"linux bwrap missing": {
-			goos:     "linux",
-			lookPath: none,
-			wantKind: sandboxKindTempdir,
-			wantNote: "bwrap not found",
+			goos:      "linux",
+			lookPath:  none,
+			wantError: "bwrap not found",
 		},
-		"explicit disable overrides os box": {
-			goos:         "darwin",
-			disableOSBox: true,
-			lookPath:     has("sandbox-exec"),
-			wantKind:     sandboxKindTempdir,
-			wantNote:     "OS sandbox disabled",
-		},
-		"unsupported os falls back to tempdir": {
-			goos:     "windows",
-			lookPath: none,
-			wantKind: sandboxKindTempdir,
-			wantNote: "no OS sandbox backend for windows",
+		"unsupported os": {
+			goos:      "windows",
+			lookPath:  none,
+			wantError: "no OS sandbox backend for windows",
 		},
 	}
 
@@ -294,13 +276,13 @@ func TestSelectBackend(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
 			env := runtimeEnv{goos: tc.goos, lookPath: tc.lookPath}
-			kind, bin, note := selectBackend(env, tc.disableOSBox)
+			kind, bin, err := selectBackend(env)
 			r.Equal(tc.wantKind, kind)
 			r.Equal(tc.wantBin, bin)
-			if tc.wantNote != "" {
-				r.Contains(note, tc.wantNote)
+			if tc.wantError != "" {
+				r.ErrorContains(err, tc.wantError)
 			} else {
-				r.Empty(note)
+				r.NoError(err)
 			}
 		})
 	}
@@ -345,7 +327,7 @@ func TestBuildProfilesAndArgs(t *testing.T) {
 	})
 }
 
-func TestNestedSandboxFallback(t *testing.T) {
+func TestDryRunNeverRetriesWithoutSandbox(t *testing.T) {
 	cases := map[string]struct {
 		goos      string
 		binName   string
@@ -389,26 +371,30 @@ func TestNestedSandboxFallback(t *testing.T) {
 				glob: func(string) ([]string, error) { return nil, nil },
 				runCmd: func(_ context.Context, dir, bin string, _ []string) (cmdOutcome, error) {
 					calls++
-					if calls == 1 {
-						r.Equal("/usr/bin/"+tc.binName, bin)
-						return cmdOutcome{exitCode: tc.simExit, stderr: tc.simStderr}, tc.simErr
-					}
-					r.Equal("sh", bin)
-					r.NoError(os.WriteFile(filepath.Join(dir, "fallback.txt"), []byte("ok\n"), 0o644))
-					return cmdOutcome{exitCode: 0, stdout: "fallback ok\n"}, nil
+					r.Equal("/usr/bin/"+tc.binName, bin)
+					return cmdOutcome{exitCode: tc.simExit, stderr: tc.simStderr}, tc.simErr
 				},
 			}
 
-			res, err := runDryRunWithEnv(context.Background(), "echo fallback ok > fallback.txt", Options{UserShell: "sh"}, env)
-			r.NoError(err)
-			r.Equal(2, calls)
-			r.Equal(sandboxKindTempdir, res.SandboxKind)
-			r.True(res.Degraded)
-			r.Contains(res.Note, "fell back to isolated temp directory")
-			r.Equal("fallback ok\n", res.Stdout)
-			r.Equal([]string{"fallback.txt"}, res.ModifiedFiles)
+			res, err := runDryRunWithEnv(context.Background(), "echo Greendale", Options{UserShell: "sh"}, env)
+			r.ErrorIs(err, tc.simErr)
+			r.Equal(1, calls)
+			r.Equal(tc.simExit, res.ExitCode)
+			r.Equal(tc.simStderr, res.Stderr)
 		})
 	}
+}
+
+func TestMissingSandboxNeverStartsShell(t *testing.T) {
+	r := require.New(t)
+	env := defaultRuntimeEnv()
+	env.lookPath = func(string) (string, error) { return "", os.ErrNotExist }
+	env.runCmd = func(context.Context, string, string, []string) (cmdOutcome, error) {
+		t.Fatal("started shell without OS sandbox")
+		return cmdOutcome{}, nil
+	}
+	_, err := runDryRunWithEnv(context.Background(), "echo Greendale", Options{}, env)
+	r.ErrorContains(err, "dry-run unavailable")
 }
 
 func TestCappedBuffer(t *testing.T) {
@@ -437,10 +423,6 @@ func TestDarwinSeatbeltBlocksOutsideWrites(t *testing.T) {
 		"sh",
 	)
 	r.NoError(err)
-	if res.Degraded {
-		t.Skipf("Seatbelt degraded in this runner environment: %s", res.Note)
-	}
-
 	r.Equal(sandboxKindSeatbelt, res.SandboxKind)
 	r.NotEqual(0, res.ExitCode)
 	r.Contains(res.Stderr, "Operation not permitted")

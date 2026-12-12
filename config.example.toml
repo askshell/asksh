@@ -12,7 +12,7 @@
 #   OpenAI:     https://api.openai.com/v1
 #   Anthropic:  https://api.anthropic.com
 #   Gemini:     https://generativelanguage.googleapis.com
-#   Ollama:     http://localhost:11434/v1
+#   Local:      http://localhost:11434/v1
 base_url = "https://openrouter.ai/api/v1"
 
 # Optional provider protocol ("openai", "openai-responses", "anthropic", "gemini", or "copilot"); defaults to "openai" if omitted.
@@ -94,7 +94,7 @@ api_key = { env = "DEEPSEEK_API_KEY" }
 
 [[models]]
 alias = "local"
-name = "Local Ollama"
+name = "Local endpoint"
 description = "Qwen 2.5 Coder on localhost"
 tier = "fast"
 model = "qwen2.5-coder:7b"

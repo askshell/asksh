@@ -81,6 +81,7 @@ func TestStreamChatTextAndToolCalls(t *testing.T) {
 
 	err := client.StreamChat(context.Background(), ep, "secret123", ChatRequest{
 		Messages:  []Message{{Role: "user", Content: "list files"}},
+		Tools:     ResponseTools(),
 		SessionID: "sess-123",
 	}, func(ev StreamEvent) {
 		switch ev.Kind {
@@ -260,7 +261,7 @@ func TestStreamChatProviderDispatchAndUsage(t *testing.T) {
 				r.Equal("sse", req.URL.Query().Get("alt"))
 
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Abed\"}]}}],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":30}}\n\n")
+				_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Abed\"}]}}],\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":30}}\n\n")
 			},
 			wantText: "Abed",
 			wantIn:   300,
@@ -338,7 +339,7 @@ func TestBuildSystemPromptMemoryAndProposePlanSchema(t *testing.T) {
 	})
 	r.Contains(promptBare, "Procedural memory:\n- [global] pkg: uv")
 
-	defs := ToolDefinitions(config.Capabilities{}, false, false)
+	defs := ResponseTools()
 	var found bool
 	for _, d := range defs {
 		if d.Function.Name == "propose_plan" {

@@ -1064,8 +1064,8 @@ func TestFSMLLMAutoApproveAndDangerEscalation(t *testing.T) {
 
 		cur, ok := fsm.CurrentPermissionTool()
 		r.True(ok)
-		r.Equal("high", cur.Danger)
-		r.Equal("Drops the users table irreversibly", cur.DangerNotes)
+		r.Equal("high", cur.PermReq.LLMDanger)
+		r.Equal("Drops the users table irreversibly", cur.PermReq.DangerNotes)
 		r.True(cur.RestrictsAlwaysAllow())
 
 		effs := fsm.ResolvePermission(PermAlwaysAllowGlobal)
@@ -1092,7 +1092,7 @@ func TestFSMLLMAutoApproveAndDangerEscalation(t *testing.T) {
 
 		cur, ok := fsm.CurrentPermissionTool()
 		r.True(ok)
-		r.Equal("medium", cur.Danger)
+		r.Equal("medium", cur.PermReq.LLMDanger)
 		r.False(cur.RestrictsAlwaysAllow())
 
 		effs := fsm.ResolvePermission(PermAlwaysAllowGlobal)

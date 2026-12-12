@@ -39,7 +39,7 @@ Only the `env` query parameter is accepted. Setting `?env=<env>` activates match
 
 ## Dry-run sandbox
 
-Use `asksh dry-run` on the CLI, or press `s` on an empty input box in the TUI when `asksh` suggests a `medium` or `high` danger command, to run a command against a temporary copy of your working directory:
+Press ++alt+s++ on empty input to try a risky local suggestion on a temporary copy of the working directory. You can also try a command directly.
 
 ```sh
 asksh dry-run "find . -name '*.tmp' -delete"
@@ -52,7 +52,7 @@ Pass `--dir <path>` to copy a different directory, or `--json` for machine-reada
 1. `asksh` creates a temporary directory and copies regular files from the working directory, skipping `.git`, `.jj`, `node_modules`, symlinks, and non-regular files.
 2. Copying stops at **500 files** or **10 MiB** total, adding a note if the cap was hit.
 3. On macOS, `asksh` executes the command inside `sandbox-exec` (`seatbelt`), denying all `network*` and `file-write*` outside the temporary directory and `/dev/null`. On Linux, it runs inside Bubblewrap (`bwrap`) with `--unshare-net`, read-only `/usr`, `/bin`, and `/lib*`, and a writable bind mount for the temporary directory.
-4. If `sandbox-exec` or `bwrap` is unavailable, or if a nested sandbox environment rejects confinement with `EPERM`, `asksh` falls back to running inside the isolated temporary directory (`tempdir`), marks the result as `degraded`, and records why in `Note`.
+4. If the OS sandbox is missing or refuses to start, the command stays unexecuted. Asksh reports the error or the sandbox process’s exit code and output.
 5. Commands time out after **15 seconds**, stdout and stderr are each capped at **512 KiB**, and SHA-256 digests identify every created, modified, or deleted file before deleting the temporary directory.
 
 See the [dry-run reference](../reference/dry-run.md) for the exact output fields and JSON schema.

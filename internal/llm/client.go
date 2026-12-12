@@ -11,7 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,7 +166,7 @@ func streamChatCompletions(
 		_ = resp.Body.Close()
 	}()
 
-	return parseSSEStream(ctx, resp.Body, ep.Model, estimateCost, emit)
+	return req.parseSSEStream(ctx, resp.Body, ep.Model, estimateCost, emit)
 }
 
 type apiStatusError struct {
@@ -219,11 +219,6 @@ func suffixIfNonEmpty(s string) string {
 		return ""
 	}
 	return ": " + s
-}
-
-func extractAPIError(body []byte) string {
-	_, msg := extractAPIErrorDetails(body)
-	return msg
 }
 
 func extractAPIErrorDetails(body []byte) (code, msg string) {
@@ -280,47 +275,40 @@ type sseChunk struct {
 	} `json:"error"`
 }
 
-func parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost bool, emit func(StreamEvent)) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	accum := make(map[int]*ToolCall)
-	var dataLines []string
-	var usage Usage
-	var hasUsage bool
-
-	flushEvent := func() (done bool, err error) {
-		if len(dataLines) == 0 {
-			return false, nil
-		}
-		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if payload == "" {
-			return false, nil
-		}
+func (req ChatRequest) parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost bool, emit func(StreamEvent)) error {
+	var result streamResult
+	err := readSSEEvents(ctx, r, func(_ string, payload string) (bool, error) {
 		if payload == "[DONE]" {
+			result.complete = true
 			return true, nil
 		}
 
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			// Ignore non-JSON keepalive payloads unless clearly malformed error.
-			return false, nil
+			return false, fmt.Errorf("invalid chat event: %w", err)
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
 			return false, errors.New(chunk.Error.Message)
 		}
 
 		if chunk.Usage != nil {
-			usage.PromptTokens = chunk.Usage.PromptTokens
-			usage.CompletionTokens = chunk.Usage.CompletionTokens
+			result.usage.PromptTokens = chunk.Usage.PromptTokens
+			result.usage.CompletionTokens = chunk.Usage.CompletionTokens
 			if chunk.Usage.PromptTokensDetails != nil {
-				usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+				result.usage.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
 			}
-			hasUsage = true
+			result.hasUsage = true
 		}
 
 		for _, ch := range chunk.Choices {
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				switch *ch.FinishReason {
+				case "tool_calls", "stop", "function_call":
+					result.complete = true
+				default:
+					return false, fmt.Errorf("chat response stopped: %s", *ch.FinishReason)
+				}
+			}
 			if ch.Delta.Content != "" {
 				emit(StreamEvent{
 					Kind: EventTextDelta,
@@ -328,26 +316,114 @@ func parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost
 				})
 			}
 			for _, tc := range ch.Delta.ToolCalls {
-				cur, ok := accum[tc.Index]
-				if !ok {
-					cur = &ToolCall{Type: "function"}
-					accum[tc.Index] = cur
-				}
+				cur := result.call(tc.Index)
 				if tc.ID != "" {
 					cur.ID = tc.ID
 				}
-				if tc.Type != "" {
-					cur.Type = tc.Type
-				}
-				if tc.Function.Name != "" {
-					cur.Function.Name += tc.Function.Name
-				}
-				if tc.Function.Arguments != "" {
-					cur.Function.Arguments += tc.Function.Arguments
-				}
+				cur.Function.Name += tc.Function.Name
+				cur.fragments.WriteString(tc.Function.Arguments)
 			}
 		}
 		return false, nil
+	})
+	if err != nil {
+		return err
+	}
+	return result.finish(req.Tools, model, estimateCost, emit)
+}
+
+// Providers stream text immediately. Release calls together only after the
+// provider confirms completion and every call has valid arguments.
+type streamResult struct {
+	complete bool
+	calls    map[int]*streamedCall
+	usage    Usage
+	hasUsage bool
+}
+
+type streamedCall struct {
+	ToolCall
+	fragments strings.Builder
+}
+
+func (r *streamResult) call(index int) *streamedCall {
+	if r.calls == nil {
+		r.calls = make(map[int]*streamedCall)
+	}
+	if r.calls[index] == nil {
+		r.calls[index] = &streamedCall{ToolCall: ToolCall{Type: "function"}}
+	}
+	return r.calls[index]
+}
+
+func (r *streamResult) finish(tools []ToolDefinition, model string, estimateCost bool, emit func(StreamEvent)) error {
+	if !r.complete {
+		return errors.New("model stream ended before completion")
+	}
+	if len(r.calls) > 0 {
+		calls := make([]ToolCall, 0, len(r.calls))
+		seen := make(map[string]bool, len(r.calls))
+		for i, index := range slices.Sorted(maps.Keys(r.calls)) {
+			call := r.calls[index]
+			tc := call.ToolCall
+			if call.fragments.Len() != 0 {
+				tc.Function.Arguments = call.fragments.String()
+			}
+			if tc.ID == "" {
+				tc.ID = fmt.Sprintf("call_%d", i)
+			}
+			name := tc.Function.Name
+			args := strings.TrimSpace(tc.Function.Arguments)
+			if seen[tc.ID] || name == "" || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+				return fmt.Errorf("invalid or duplicate tool call %q", tc.ID)
+			}
+			if !slices.ContainsFunc(tools, func(d ToolDefinition) bool { return d.Function.Name == name }) {
+				return fmt.Errorf("model requested unavailable tool %q", name)
+			}
+			if (name == "suggest_command" || name == "propose_plan") && len(r.calls) > 1 {
+				return fmt.Errorf("%s must be the only tool call in a reply", name)
+			}
+			if name == "suggest_command" || name == "execute_shell_command" {
+				var a struct{ Command string }
+				if json.Unmarshal([]byte(args), &a) != nil || strings.TrimSpace(a.Command) == "" {
+					return fmt.Errorf("missing command for %s", name)
+				}
+			}
+			seen[tc.ID] = true
+			calls = append(calls, tc)
+		}
+		emit(StreamEvent{Kind: EventToolCallsReady, ToolCalls: calls})
+	}
+	if r.hasUsage {
+		if estimateCost {
+			r.usage.EstimatedCostUSD = EstimateCostUSD(model, r.usage)
+		}
+		emit(StreamEvent{Kind: EventUsage, Usage: &r.usage})
+	}
+	emit(StreamEvent{Kind: EventDone})
+	return nil
+}
+
+func readSSEEvents(ctx context.Context, r io.Reader, handle func(eventName, payload string) (bool, error)) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var eventName string
+	var dataLines []string
+
+	flush := func() (bool, error) {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return false, nil
+		}
+		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		name := eventName
+		dataLines = dataLines[:0]
+		eventName = ""
+		if payload == "" {
+			return false, nil
+		}
+		return handle(name, payload)
 	}
 
 	for scanner.Scan() {
@@ -356,16 +432,20 @@ func parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost
 		}
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
-			done, err := flushEvent()
+			done, err := flush()
 			if err != nil {
 				return err
 			}
 			if done {
-				break
+				return nil
 			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(after)
 			continue
 		}
 		if after, ok := strings.CutPrefix(line, "data:"); ok {
@@ -380,43 +460,6 @@ func parseSSEStream(ctx context.Context, r io.Reader, model string, estimateCost
 		return fmt.Errorf("reading SSE stream: %w", err)
 	}
 
-	if _, err := flushEvent(); err != nil {
-		return err
-	}
-
-	if len(accum) > 0 {
-		indices := make([]int, 0, len(accum))
-		for idx := range accum {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
-		calls := make([]ToolCall, 0, len(indices))
-		for i, idx := range indices {
-			tc := *accum[idx]
-			if tc.ID == "" {
-				tc.ID = fmt.Sprintf("call_%d", i)
-			}
-			if tc.Type == "" {
-				tc.Type = "function"
-			}
-			calls = append(calls, tc)
-		}
-		emit(StreamEvent{
-			Kind:      EventToolCallsReady,
-			ToolCalls: calls,
-		})
-	}
-
-	if hasUsage {
-		if estimateCost {
-			usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
-		}
-		emit(StreamEvent{
-			Kind:  EventUsage,
-			Usage: &usage,
-		})
-	}
-
-	emit(StreamEvent{Kind: EventDone})
-	return nil
+	_, err := flush()
+	return err
 }

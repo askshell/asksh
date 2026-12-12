@@ -44,43 +44,14 @@ func (t grepFilesTool) Enabled(caps config.Capabilities, _, _ bool) bool {
 }
 
 func (t grepFilesTool) Schema() llm.ToolDefinition {
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: llm.FunctionSchema{
-			Name:        "grep_files",
-			Description: "Search file contents with a regular expression or literal pattern, skipping VCS, node_modules, hidden build dirs, and binary files.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"pattern": map[string]any{
-						"type":        "string",
-						"description": "Regular expression (or literal string when literal=true) to search for.",
-					},
-					"path": map[string]any{
-						"type":        "string",
-						"description": "File or directory to search (defaults to working directory).",
-					},
-					"glob": map[string]any{
-						"type":        "string",
-						"description": "Optional doublestar glob filter for matching file paths (e.g. '*.go', 'internal/**/*.go').",
-					},
-					"case_insensitive": map[string]any{
-						"type":        "boolean",
-						"description": "Perform case-insensitive matching (default false).",
-					},
-					"literal": map[string]any{
-						"type":        "boolean",
-						"description": "Treat pattern as a literal string rather than a regular expression (default false).",
-					},
-					"max_results": map[string]any{
-						"type":        "integer",
-						"description": "Maximum number of matching lines to return (default 50, max 200).",
-					},
-				},
-				"required": []string{"pattern"},
-			},
-		},
-	}
+	return llm.NewTool(t.Name(), "Search file contents with a regular expression or literal pattern, skipping VCS, node_modules, hidden build dirs, and binary files.", map[string]any{
+		"pattern":          map[string]any{"type": "string", "description": "Regular expression (or literal string when literal=true) to search for."},
+		"path":             map[string]any{"type": "string", "description": "File or directory to search (defaults to working directory)."},
+		"glob":             map[string]any{"type": "string", "description": "Optional doublestar glob filter for matching file paths (e.g. '*.go', 'internal/**/*.go')."},
+		"case_insensitive": map[string]any{"type": "boolean", "description": "Perform case-insensitive matching (default false)."},
+		"literal":          map[string]any{"type": "boolean", "description": "Treat pattern as a literal string rather than a regular expression (default false)."},
+		"max_results":      map[string]any{"type": "integer", "description": "Maximum number of matching lines to return (default 50, max 200)."},
+	}, "pattern")
 }
 
 func (t grepFilesTool) Permission(argsJSON, workDir string) (permissions.Request, permissions.Rule, string) {
@@ -340,31 +311,11 @@ func (t globFilesTool) Enabled(caps config.Capabilities, _, _ bool) bool {
 }
 
 func (t globFilesTool) Schema() llm.ToolDefinition {
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: llm.FunctionSchema{
-			Name:        "glob_files",
-			Description: "Discover files matching a doublestar glob pattern, skipping .git, .jj, and node_modules.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"pattern": map[string]any{
-						"type":        "string",
-						"description": "Doublestar glob pattern (e.g. '**/*.go', 'internal/**/*.go', '*.md').",
-					},
-					"path": map[string]any{
-						"type":        "string",
-						"description": "Root directory to search (defaults to working directory).",
-					},
-					"max_results": map[string]any{
-						"type":        "integer",
-						"description": "Maximum number of file paths to return (default 200, max 200).",
-					},
-				},
-				"required": []string{"pattern"},
-			},
-		},
-	}
+	return llm.NewTool(t.Name(), "Discover files matching a doublestar glob pattern, skipping .git, .jj, and node_modules.", map[string]any{
+		"pattern":     map[string]any{"type": "string", "description": "Doublestar glob pattern (e.g. '**/*.go', 'internal/**/*.go', '*.md')."},
+		"path":        map[string]any{"type": "string", "description": "Root directory to search (defaults to working directory)."},
+		"max_results": map[string]any{"type": "integer", "description": "Maximum number of file paths to return (default 200, max 200)."},
+	}, "pattern")
 }
 
 func (t globFilesTool) Permission(argsJSON, workDir string) (permissions.Request, permissions.Rule, string) {
@@ -494,21 +445,5 @@ func resolveSearchTarget(rawPath, workDir string) string {
 }
 
 func searchPermission(rawPath, workDir, summary string) (permissions.Request, permissions.Rule, string) {
-	target := resolveSearchTarget(rawPath, workDir)
-	resolved := ResolveToolPath(target)
-	targetDir := resolved
-	if info, err := os.Stat(resolved); err == nil && !info.IsDir() {
-		targetDir = filepath.Dir(resolved)
-	}
-	return permissions.Request{
-			Kind:      permissions.ToolRead,
-			FilePath:  target,
-			TargetDir: targetDir,
-		},
-		permissions.Rule{
-			Tool:     string(permissions.ToolRead),
-			Scope:    resolved,
-			HasScope: resolved != "",
-		},
-		summary
+	return filePermission(permissions.ToolRead, resolveSearchTarget(rawPath, workDir), summary)
 }

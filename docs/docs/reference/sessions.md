@@ -46,6 +46,6 @@ Atomically restores snapshotted files from `~/.local/share/asksh/snapshots/<sess
 asksh record --shell <shell> --exit <code> --duration <ms> --cmd <command> [--stderr <tail>]
 ```
 
-Records a shell command execution event and ambient directory context. If `askshd` is running, `asksh record` sends the event over the daemon Unix socket (500ms timeout); otherwise it writes directly to `sessions.db`. `--stderr` is truncated to the trailing 4,096 bytes.
+Writes the command, exit code, duration and directory context to the local `sessions.db` database. `--stderr` is truncated to the trailing 4,096 bytes.
 
 Blank commands are ignored, and `asksh init` hooks call this command automatically.

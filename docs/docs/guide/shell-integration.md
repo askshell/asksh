@@ -1,6 +1,6 @@
 # Shell integration
 
-`asksh init <shell>` prints a shell script that sets up `?` and `Alt+?` keybindings and background command telemetry. Evaluating this script in your startup file enables inline prompt replacement and `asksh fix`.
+`asksh init <shell>` prints a shell script that sets up `?` and `Alt+?` keybindings and local command recording. Evaluating this script in your startup file enables inline prompt replacement and `asksh fix`.
 
 ## Setup
 
@@ -46,7 +46,7 @@ Under the hood, the hook emits an OSC `133;C` sequence to `/dev/tty`, sets `ASKS
 
 ## Command telemetry hooks
 
-Each shell hook also captures finished commands asynchronously in the background by running:
+When a command finishes, the hook runs the following command asynchronously so your prompt stays responsive.
 
 ```sh
 asksh record --shell <shell> --exit <code> --duration <ms> --cmd <command>
@@ -58,39 +58,4 @@ Empty lines and commands starting with `asksh` are skipped. How each shell colle
 - **bash**: uses a `DEBUG` trap (`_asksh_debug_trap`, guarded against subshells and completion) paired with `PROMPT_COMMAND` (supporting both array and string `PROMPT_COMMAND`). Duration uses `EPOCHREALTIME` when available and falls back to `SECONDS`.
 - **fish**: uses `--on-event fish_preexec` and `--on-event fish_postexec` with `$CMD_DURATION`.
 
-`asksh record` sends telemetry over the `askshd` Unix socket when the daemon is running (500ms timeout) and falls back to writing directly to `~/.local/share/asksh/sessions.db`.
-
-## Prompt status badge
-
-If you use the [background daemon](daemon.md), you can embed `asksh prompt` in your shell prompt to show active jobs and alerts:
-
-```text
-[asksh: 1 bg, 1 watch, 1 alert]
-```
-
-`asksh prompt` uses a 50ms timeout and prints nothing when `askshd` is stopped or no jobs are active or alerting.
-
-=== "zsh"
-
-    ```sh
-    setopt PROMPT_SUBST
-    PROMPT='$(asksh prompt) '"$PROMPT"
-    ```
-
-=== "bash"
-
-    ```sh
-    PS1='$(asksh prompt) '"$PS1"
-    ```
-
-=== "fish"
-
-    ```fish
-    function fish_prompt
-        set -l badge (asksh prompt)
-        if test -n "$badge"
-            echo -n "$badge "
-        end
-        # ...your existing prompt...
-    end
-    ```
+`asksh record` writes directly to the local session database at `~/.local/share/asksh/sessions.db`. This lets `asksh fix` find the last failure.

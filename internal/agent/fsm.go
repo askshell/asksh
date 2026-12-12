@@ -44,10 +44,9 @@ const (
 type ExitAction int
 
 const (
-	ExitNone ExitAction = iota
+	ExitCancel ExitAction = iota
 	ExitExecute
 	ExitInsert
-	ExitCancel
 )
 
 // PendingToolCall describes a non-suggest tool call queued or executing in the current turn.
@@ -56,14 +55,11 @@ type PendingToolCall struct {
 	Name       string
 	ArgsJSON   string
 	ReadOnly   bool
-	PermReq     permissions.Request
-	Rule        permissions.Rule
-	Summary     string
-	Danger      string
-	DangerNotes string
-	Preflight   *permissions.PreflightReport
-	Done        bool
-	Outcome    tools.Outcome
+	PermReq    permissions.Request
+	Rule       permissions.Rule
+	Summary    string
+	Preflight  *permissions.PreflightReport
+	Done       bool
 	ShellLines []string
 }
 
@@ -240,12 +236,34 @@ func latestTurnRoutingInput(events []ConversationEvent, viewStart int) (string, 
 	return "", hasPriorTools
 }
 
-// LatestSuggestedCommand returns the most recent visible suggested command, if any.
+// ChatRequest prepares one model turn for both the terminal and pipe drivers.
+func (f *FSM) ChatRequest(sys llm.SystemContext, sessionID string, hasHistory bool) (config.ResolvedEndpoint, llm.ChatRequest) {
+	sys.Target = f.ActiveTargetURI()
+	if f.Skills != nil {
+		sys.Skills, sys.SkillsOverflow = f.Skills.ModelSummaries(skills.DefaultBudgetChars)
+	}
+	cfg := f.Config
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	model := f.EffectiveModel(strings.TrimSpace(sys.CurrentBuffer) != "")
+	msgs := []llm.Message{{Role: "system", Content: llm.BuildSystemPrompt(sys)}}
+	return cfg.ResolveModel(model), llm.ChatRequest{
+		Messages:  append(msgs, EventsToLLMMessages(f.Events, DefaultContextMaxChars)...),
+		Tools:     f.ToolRegistry().Definitions(cfg.Capabilities, hasHistory, len(sys.Skills) > 0),
+		SessionID: sessionID,
+	}
+}
+
+// LatestSuggestedCommand returns only the current visible turn's suggestion.
 func (f *FSM) LatestSuggestedCommand() (SuggestedCommand, bool) {
 	start := min(f.ViewStart, len(f.Events))
 	for i := len(f.Events) - 1; i >= start; i-- {
-		if sc, ok := f.Events[i].AsSuggestedCommand(); ok {
-			return sc, true
+		switch f.Events[i].Kind {
+		case EventUserMessage, EventSkillInvocation, EventSystemContext:
+			return SuggestedCommand{}, false
+		case EventToolCall:
+			return f.Events[i].AsSuggestedCommand()
 		}
 	}
 	return SuggestedCommand{}, false
@@ -313,9 +331,9 @@ func (f *FSM) handleSlashCommand(trimmed string) []Effect {
 			"- `/target [uri]` — show or switch execution target (local, ssh://, docker://, k8s://)",
 			"",
 			"**Keybindings**",
-			"- `Enter` — send prompt, or run suggested command when input is empty",
-			"- `Tab` — insert suggested command onto your shell prompt (or accept slash completion)",
-			"- `s` — run a dangerous suggested command in an ephemeral dry-run sandbox (when input is empty)",
+			"- `Enter` — send a prompt, run a local suggestion via the shell hook, or print it in standalone mode",
+			"- `Tab` — edit a local suggestion in your shell or complete a slash command",
+			"- `Alt+S` — dry-run a risky local suggestion",
 			"- `Shift+Enter` / `Ctrl+J` — insert a newline",
 			"- `Esc` — cancel streaming/confirmation or exit",
 		}, "\n")
@@ -619,34 +637,20 @@ func (f *FSM) finishPlan() []Effect {
 
 // ExecuteSuggested handles pressing Enter when the input is blank and a command was suggested.
 func (f *FSM) ExecuteSuggested() []Effect {
-	switch f.State {
-	case StateIdle:
-		sc, ok := f.LatestSuggestedCommand()
-		if !ok {
-			return []Effect{{Kind: EffectExit, ExitAction: ExitCancel}}
-		}
-		if sc.IsDangerous() {
-			f.nextTimeoutID++
-			f.DangerTimeout = f.nextTimeoutID
-			f.State = StateConfirmDanger
-			return []Effect{{
-				Kind:      EffectScheduleDangerTimeout,
-				TimeoutID: f.DangerTimeout,
-			}}
-		}
-		return []Effect{{Kind: EffectExit, ExitAction: ExitExecute, ExitCmd: sc.Command}}
-
-	case StateConfirmDanger:
-		sc, ok := f.LatestSuggestedCommand()
-		if !ok {
-			f.State = StateIdle
-			return nil
-		}
-		return []Effect{{Kind: EffectExit, ExitAction: ExitExecute, ExitCmd: sc.Command}}
-
-	default:
+	if f.State != StateIdle && f.State != StateConfirmDanger {
 		return nil
 	}
+	sc, ok := f.LatestSuggestedCommand()
+	if !ok {
+		return nil
+	}
+	if sc.IsDangerous() && f.State != StateConfirmDanger {
+		f.nextTimeoutID++
+		f.DangerTimeout = f.nextTimeoutID
+		f.State = StateConfirmDanger
+		return []Effect{{Kind: EffectScheduleDangerTimeout, TimeoutID: f.DangerTimeout}}
+	}
+	return []Effect{{Kind: EffectExit, ExitAction: ExitExecute, ExitCmd: sc.Command}}
 }
 
 // InsertSuggested handles pressing Tab when a command was suggested.
@@ -700,7 +704,6 @@ func (f *FSM) Cancel() []Effect {
 		for i := range f.Queue {
 			if !f.Queue[i].Done {
 				f.Queue[i].Done = true
-				f.Queue[i].Outcome = tools.Outcome{Content: ResultUserCancelled, IsError: true}
 				effects = append(effects, f.recordEvent(ConversationEvent{
 					Kind:     EventToolResult,
 					ToolID:   f.Queue[i].ID,
@@ -900,7 +903,6 @@ func (f *FSM) ResolvePermission(choice PermissionChoice) []Effect {
 	switch choice {
 	case PermDeny:
 		tc.Done = true
-		tc.Outcome = tools.Outcome{Content: ResultDeniedByUser, IsError: true}
 		effects = append(effects, f.recordEvent(ConversationEvent{
 			Kind:     EventToolResult,
 			ToolID:   tc.ID,
@@ -966,7 +968,6 @@ func (f *FSM) OnToolCompleted(toolID string, outcome tools.Outcome) []Effect {
 	}
 
 	f.Queue[idx].Done = true
-	f.Queue[idx].Outcome = outcome
 	delete(f.InFlight, toolID)
 	eff := f.recordEvent(ConversationEvent{
 		Kind:         EventToolResult,
@@ -1009,30 +1010,23 @@ func (f *FSM) advanceToolQueue() []Effect {
 			continue
 		}
 
-		decision := f.checkPermission(*tc)
-		if decision == permissions.Allow && tc.ReadOnly {
-			batchStarted = true
-			f.markInFlight(tc.ID)
-			f.State = StateRunningTools
-			effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
-			f.CurrentToolIdx++
-			continue
-		}
-		if batchStarted {
+		decision := f.checkPermission(tc)
+		if batchStarted && (decision != permissions.Allow || !tc.ReadOnly) {
 			return effects
 		}
-
 		switch decision {
 		case permissions.Allow:
 			f.markInFlight(tc.ID)
 			f.State = StateRunningTools
 			effects = append(effects, Effect{Kind: EffectExecuteTool, Tool: *tc})
 			f.CurrentToolIdx++
-			return effects
+			if !tc.ReadOnly {
+				return effects
+			}
+			batchStarted = true
 
 		case permissions.Deny:
 			tc.Done = true
-			tc.Outcome = tools.Outcome{Content: ResultDeniedByRules, IsError: true}
 			effects = append(effects, f.recordEvent(ConversationEvent{
 				Kind:     EventToolResult,
 				ToolID:   tc.ID,
@@ -1069,7 +1063,7 @@ func (tc PendingToolCall) RestrictsAlwaysAllow() bool {
 	if tc.Preflight != nil && tc.Preflight.Level != permissions.RiskLow {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(tc.Danger), string(permissions.RiskHigh))
+	return strings.EqualFold(strings.TrimSpace(tc.PermReq.LLMDanger), string(permissions.RiskHigh))
 }
 
 func ruleForSave(tc PendingToolCall, projectScoped bool) (permissions.Rule, bool) {
@@ -1089,7 +1083,7 @@ func ruleForSave(tc PendingToolCall, projectScoped bool) (permissions.Rule, bool
 	}
 }
 
-func (f *FSM) checkPermission(tc PendingToolCall) permissions.Decision {
+func (f *FSM) checkPermission(tc *PendingToolCall) permissions.Decision {
 	if f.Config != nil && f.Config.Yolo {
 		return permissions.Allow
 	}
@@ -1098,20 +1092,9 @@ func (f *FSM) checkPermission(tc PendingToolCall) permissions.Decision {
 			return permissions.Allow
 		}
 	}
-	req := tc.PermReq
-	if req.TargetEnv == "" {
-		req.TargetEnv = f.TargetEnv
-	}
-	if req.WorkingDir == "" {
-		req.WorkingDir = f.WorkingDir
-	}
-	if !req.IsRemote {
-		req.IsRemote = f.ActiveTargetURI() != string(target.KindLocal)
-	}
-	if req.AutoApproveRisk == "" {
-		req.AutoApproveRisk = f.Config.EffectiveAutoApproveRisk()
-	}
-	return f.Permissions.Check(req)
+	decision, report := f.Permissions.CheckWithReport(tc.PermReq)
+	tc.Preflight = report
+	return decision
 }
 
 func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
@@ -1120,19 +1103,8 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 	autoApproveRisk := f.Config.EffectiveAutoApproveRisk()
 	req, rule, summary, ok := reg.PermissionFor(tc.Function.Name, tc.Function.Arguments, f.WorkingDir)
 	if !ok {
-		return PendingToolCall{
-			ID:       tc.ID,
-			Name:     tc.Function.Name,
-			ArgsJSON: tc.Function.Arguments,
-			PermReq: permissions.Request{
-				TargetEnv:       f.TargetEnv,
-				WorkingDir:      f.WorkingDir,
-				IsRemote:        isRemote,
-				AutoApproveRisk: autoApproveRisk,
-			},
-			Rule:    permissions.Rule{Tool: tc.Function.Name},
-			Summary: tc.Function.Name,
-		}
+		rule.Tool = tc.Function.Name
+		summary = tc.Function.Name
 	}
 	req.TargetEnv = f.TargetEnv
 	req.WorkingDir = f.WorkingDir
@@ -1147,34 +1119,13 @@ func (f *FSM) buildPendingToolCall(tc llm.ToolCall) PendingToolCall {
 			req.HasDynamic = skills.HasDynamicCommands(s.Body)
 		}
 	}
-	var preflight *permissions.PreflightReport
-	var danger, dangerNotes string
-	if req.Kind == permissions.ToolShell {
-		var shellArgs struct {
-			Danger      string `json:"danger"`
-			DangerNotes string `json:"danger_notes"`
-		}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &shellArgs)
-		danger = strings.ToLower(strings.TrimSpace(shellArgs.Danger))
-		dangerNotes = strings.TrimSpace(shellArgs.DangerNotes)
-		if req.LLMDanger == "" {
-			req.LLMDanger = danger
-		}
-		if strings.TrimSpace(req.Command) != "" {
-			report := permissions.AnalyzeCommand(req.Command, f.WorkingDir)
-			preflight = &report
-		}
-	}
 	return PendingToolCall{
-		ID:          tc.ID,
-		Name:        tc.Function.Name,
-		ArgsJSON:    tc.Function.Arguments,
-		ReadOnly:    reg.IsReadOnly(tc.Function.Name),
-		PermReq:     req,
-		Rule:        rule,
-		Summary:     summary,
-		Danger:      danger,
-		DangerNotes: dangerNotes,
-		Preflight:   preflight,
+		ID:       tc.ID,
+		Name:     tc.Function.Name,
+		ArgsJSON: tc.Function.Arguments,
+		ReadOnly: reg.IsReadOnly(tc.Function.Name),
+		PermReq:  req,
+		Rule:     rule,
+		Summary:  summary,
 	}
 }

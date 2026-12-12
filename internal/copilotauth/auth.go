@@ -569,7 +569,7 @@ func (s *Store) ExchangeToken(ctx context.Context, host, oauthToken string) (Ses
 		return SessionToken{}, fmt.Errorf("decoding Copilot token response: %w", err)
 	}
 	if strings.TrimSpace(decoded.Token) == "" {
-		return SessionToken{}, errors.New("Copilot token exchange returned an empty token")
+		return SessionToken{}, errors.New("empty token returned by Copilot token exchange")
 	}
 
 	apiBase := deriveAPIBaseURL(decoded.Endpoints.API, decoded.Token)

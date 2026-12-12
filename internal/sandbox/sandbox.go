@@ -1,5 +1,5 @@
 // Package sandbox implements ephemeral dry-run command execution with OS-level
-// write and network confinement when available and graceful tempdir fallback.
+// write and network confinement.
 package sandbox
 
 import (
@@ -29,14 +29,13 @@ const (
 
 	sandboxKindSeatbelt = "seatbelt"
 	sandboxKindBwrap    = "bwrap"
-	sandboxKindTempdir  = "tempdir"
 )
 
 // DryRunResult captures the outcome and filesystem mutations of a dry-run execution.
 type DryRunResult struct {
 	Command       string
 	SandboxKind   string
-	Degraded      bool
+	Degraded      bool // Always false, retained for JSON compatibility.
 	Note          string
 	ExitCode      int
 	Stdout        string
@@ -50,7 +49,6 @@ type Options struct {
 	WorkingDir   string
 	UserShell    string
 	Timeout      time.Duration
-	DisableOSBox bool
 	MaxCopyFiles int
 	MaxCopyBytes int64
 }
@@ -82,15 +80,7 @@ func defaultRuntimeEnv() runtimeEnv {
 
 // RunDryRun executes command inside an ephemeral dry-run sandbox copied from workingDir.
 func RunDryRun(ctx context.Context, command, workingDir, userShell string) (DryRunResult, error) {
-	return RunDryRunWithOptions(ctx, command, Options{
-		WorkingDir: workingDir,
-		UserShell:  userShell,
-	})
-}
-
-// RunDryRunWithOptions executes command inside an ephemeral dry-run sandbox using opts.
-func RunDryRunWithOptions(ctx context.Context, command string, opts Options) (DryRunResult, error) {
-	return runDryRunWithEnv(ctx, command, opts, defaultRuntimeEnv())
+	return runDryRunWithEnv(ctx, command, Options{WorkingDir: workingDir, UserShell: userShell}, defaultRuntimeEnv())
 }
 
 func runDryRunWithEnv(ctx context.Context, command string, opts Options, env runtimeEnv) (DryRunResult, error) {
@@ -101,6 +91,10 @@ func runDryRunWithEnv(ctx context.Context, command string, opts Options, env run
 		ctx = context.Background()
 	}
 	opts = opts.withDefaults()
+	kind, binPath, err := selectBackend(env)
+	if err != nil {
+		return DryRunResult{}, fmt.Errorf("dry-run unavailable: %w", err)
+	}
 
 	rawTmpDir, err := os.MkdirTemp("", "asksh-dryrun-*")
 	if err != nil {
@@ -120,35 +114,25 @@ func runDryRunWithEnv(ctx context.Context, command string, opts Options, env run
 		return DryRunResult{}, err
 	}
 
-	kind, binPath, note := selectBackend(env, opts.DisableOSBox)
-	note = joinNotes(note, copyNote)
-	degraded := kind == sandboxKindTempdir
-
 	shellBin, shellArgs := shellCmdArgs(opts.UserShell, command)
-	execBin, execArgs := buildCommandArgs(kind, binPath, tmpDir, shellBin, shellArgs, env)
+	var args []string
+	switch kind {
+	case sandboxKindSeatbelt:
+		args = append([]string{"-p", buildSeatbeltProfile(tmpDir), shellBin}, shellArgs...)
+	case sandboxKindBwrap:
+		args = buildBwrapArgs(tmpDir, shellBin, shellArgs, env)
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
 
-	outcome, runErr := env.runCmd(runCtx, tmpDir, execBin, execArgs)
-
-	// Nested sandbox environments (for example sandbox_apply EPERM on macOS) prevent OS
-	// confinement from starting; retry directly inside the isolated temp directory.
-	if kind != sandboxKindTempdir && runCtx.Err() == nil && shouldFallbackToTempdir(kind, outcome, runErr) {
-		fallbackNote := fmt.Sprintf("%s sandbox unavailable (%s); fell back to isolated temp directory", kind, fallbackReason(outcome, runErr))
-		kind = sandboxKindTempdir
-		degraded = true
-		note = joinNotes(fallbackNote, copyNote)
-		outcome, runErr = env.runCmd(runCtx, tmpDir, shellBin, shellArgs)
-	}
-
+	outcome, runErr := env.runCmd(runCtx, tmpDir, binPath, args)
 	modified, diffErr := computeModifiedFiles(tmpDir, preDigests)
 
 	res := DryRunResult{
 		Command:       command,
 		SandboxKind:   kind,
-		Degraded:      degraded,
-		Note:          note,
+		Note:          copyNote,
 		ExitCode:      outcome.exitCode,
 		Stdout:        outcome.stdout,
 		Stderr:        outcome.stderr,
@@ -273,7 +257,7 @@ func copyRegularFile(srcPath, dstPath string, perm fs.FileMode) ([32]byte, int64
 	if err != nil {
 		return [32]byte{}, 0, err
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
@@ -354,7 +338,7 @@ func hashFile(path string) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
@@ -365,42 +349,21 @@ func hashFile(path string) ([32]byte, error) {
 	return digest, nil
 }
 
-func selectBackend(env runtimeEnv, disableOSBox bool) (string, string, string) {
-	if disableOSBox {
-		return sandboxKindTempdir, "", "OS sandbox disabled; running in isolated temp directory without OS write/network confinement"
-	}
-
+func selectBackend(env runtimeEnv) (string, string, error) {
+	var kind, name string
 	switch env.goos {
 	case "darwin":
-		p, err := env.lookPath("sandbox-exec")
-		if err != nil {
-			return sandboxKindTempdir, "", "sandbox-exec not found on PATH; running in isolated temp directory without OS write/network confinement"
-		}
-		return sandboxKindSeatbelt, p, ""
+		kind, name = sandboxKindSeatbelt, "sandbox-exec"
 	case "linux":
-		p, err := env.lookPath("bwrap")
-		if err != nil {
-			return sandboxKindTempdir, "", "bwrap not found on PATH; running in isolated temp directory without OS write/network confinement"
-		}
-		return sandboxKindBwrap, p, ""
+		kind, name = sandboxKindBwrap, "bwrap"
 	default:
-		return sandboxKindTempdir, "", fmt.Sprintf("no OS sandbox backend for %s; running in isolated temp directory without OS write/network confinement", env.goos)
+		return "", "", fmt.Errorf("no OS sandbox backend for %s", env.goos)
 	}
-}
-
-func buildCommandArgs(kind, binPath, tmpDir, shellBin string, shellArgs []string, env runtimeEnv) (string, []string) {
-	switch kind {
-	case sandboxKindSeatbelt:
-		profile := buildSeatbeltProfile(tmpDir)
-		args := make([]string, 0, 3+len(shellArgs))
-		args = append(args, "-p", profile, shellBin)
-		args = append(args, shellArgs...)
-		return binPath, args
-	case sandboxKindBwrap:
-		return binPath, buildBwrapArgs(tmpDir, shellBin, shellArgs, env)
-	default:
-		return shellBin, shellArgs
+	path, err := env.lookPath(name)
+	if err != nil {
+		return "", "", fmt.Errorf("%s not found on PATH: %w", name, err)
 	}
+	return kind, path, nil
 }
 
 func buildSeatbeltProfile(resolvedTmpDir string) string {
@@ -441,14 +404,7 @@ func buildBwrapArgs(resolvedTmpDir, shellBin string, shellArgs []string, env run
 func shellCmdArgs(shell, command string) (string, []string) {
 	shell = strings.TrimSpace(shell)
 	if shell == "" {
-		if runtime.GOOS == "windows" {
-			return "cmd", []string{"/C", command}
-		}
-		return "sh", []string{"-c", command}
-	}
-	base := strings.ToLower(filepath.Base(shell))
-	if base == "cmd" || base == "cmd.exe" {
-		return shell, []string{"/C", command}
+		shell = "sh"
 	}
 	return shell, []string{"-c", command}
 }
@@ -487,39 +443,6 @@ func runProcess(ctx context.Context, dir, bin string, args []string) (cmdOutcome
 		return outcome, fmt.Errorf("execute %q: %w", bin, err)
 	}
 	return outcome, nil
-}
-
-func shouldFallbackToTempdir(kind string, outcome cmdOutcome, runErr error) bool {
-	if runErr != nil {
-		return outcome.exitCode == -1 && !errors.Is(runErr, exec.ErrWaitDelay)
-	}
-	if outcome.exitCode == 0 {
-		return false
-	}
-	switch kind {
-	case sandboxKindSeatbelt:
-		return strings.Contains(outcome.stderr, "sandbox_apply") &&
-			(strings.Contains(outcome.stderr, "Operation not permitted") || strings.Contains(outcome.stderr, "EPERM"))
-	case sandboxKindBwrap:
-		return strings.Contains(outcome.stderr, "bwrap:") &&
-			(strings.Contains(outcome.stderr, "Operation not permitted") || strings.Contains(outcome.stderr, "No permissions"))
-	default:
-		return false
-	}
-}
-
-func fallbackReason(outcome cmdOutcome, runErr error) string {
-	if runErr != nil {
-		return runErr.Error()
-	}
-	msg := strings.TrimSpace(outcome.stderr)
-	if msg == "" {
-		return fmt.Sprintf("exit code %d", outcome.exitCode)
-	}
-	if line, _, found := strings.Cut(msg, "\n"); found {
-		return line
-	}
-	return msg
 }
 
 func joinNotes(parts ...string) string {

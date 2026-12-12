@@ -12,7 +12,8 @@ import (
 
 func TestRecordAndRecentShellEvents(t *testing.T) {
 	r := require.New(t)
-	store := openTestStore(t)
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store := openTestStoreAt(t, path)
 
 	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	events := []ShellEvent{
@@ -58,7 +59,7 @@ func TestRecordAndRecentShellEvents(t *testing.T) {
 	}
 
 	for _, ev := range events {
-		r.NoError(store.RecordShellEvent(ev))
+		r.NoError(RecordShellEvent(path, ev))
 	}
 
 	tests := map[string]struct {
@@ -108,11 +109,12 @@ func TestRecordAndRecentShellEvents(t *testing.T) {
 
 func TestRecentShellEventsDefaultLimitAndSameSecondOrder(t *testing.T) {
 	r := require.New(t)
-	store := openTestStore(t)
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store := openTestStoreAt(t, path)
 
 	ts := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
 	for i := 1; i <= 12; i++ {
-		r.NoError(store.RecordShellEvent(ShellEvent{
+		r.NoError(RecordShellEvent(path, ShellEvent{
 			TS:      ts,
 			Shell:   "zsh",
 			CWD:     "/greendale/studyroom",
@@ -130,9 +132,8 @@ func TestRecentShellEventsDefaultLimitAndSameSecondOrder(t *testing.T) {
 
 func TestRecordShellEventPrunesToMaxRows(t *testing.T) {
 	r := require.New(t)
-	store := openTestStore(t)
-
-	r.NoError(migrateTelemetry(store.db))
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store := openTestStoreAt(t, path)
 
 	base := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
 	tx, err := store.db.Begin()
@@ -147,7 +148,7 @@ func TestRecordShellEventPrunesToMaxRows(t *testing.T) {
 	r.NoError(tx.Commit())
 
 	for i := maxShellEvents + 1; i <= maxShellEvents+5; i++ {
-		r.NoError(store.RecordShellEvent(ShellEvent{
+		r.NoError(RecordShellEvent(path, ShellEvent{
 			TS:      base.Add(time.Duration(i) * time.Second),
 			Shell:   "zsh",
 			CWD:     "/greendale",
@@ -173,7 +174,8 @@ func TestRecordShellEventPrunesToMaxRows(t *testing.T) {
 
 func TestLastFailedShellEvent(t *testing.T) {
 	r := require.New(t)
-	store := openTestStore(t)
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store := openTestStoreAt(t, path)
 
 	// Empty table returns nil, nil.
 	empty, err := store.LastFailedShellEvent("/greendale/studyroom", "/greendale")
@@ -181,7 +183,7 @@ func TestLastFailedShellEvent(t *testing.T) {
 	r.Nil(empty)
 
 	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	r.NoError(store.RecordShellEvent(ShellEvent{
+	r.NoError(RecordShellEvent(path, ShellEvent{
 		TS:         base.Add(1 * time.Second),
 		Shell:      "zsh",
 		CWD:        "/greendale/studyroom",
@@ -191,7 +193,7 @@ func TestLastFailedShellEvent(t *testing.T) {
 		DurationMS: 310,
 		StderrTail: "undefined: InspectorSpacetime",
 	}))
-	r.NoError(store.RecordShellEvent(ShellEvent{
+	r.NoError(RecordShellEvent(path, ShellEvent{
 		TS:       base.Add(2 * time.Second),
 		Shell:    "zsh",
 		CWD:      "/greendale/studyroom",
@@ -199,7 +201,7 @@ func TestLastFailedShellEvent(t *testing.T) {
 		Command:  "git status",
 		ExitCode: 0,
 	}))
-	r.NoError(store.RecordShellEvent(ShellEvent{
+	r.NoError(RecordShellEvent(path, ShellEvent{
 		TS:         base.Add(3 * time.Second),
 		Shell:      "bash",
 		CWD:        "/greendale/library",
@@ -309,12 +311,10 @@ func TestFormatRecentShellEvents(t *testing.T) {
 	}
 }
 
-func TestTelemetryNilStoreGuardsAndLazyMigration(t *testing.T) {
+func TestTelemetryNilStoreGuardsAndMigration(t *testing.T) {
 	r := require.New(t)
 
 	var nilStore *Store
-	r.Error(nilStore.RecordShellEvent(ShellEvent{Command: "pwd"}))
-
 	evList, err := nilStore.RecentShellEvents("/greendale", "", 5)
 	r.NoError(err)
 	r.Nil(evList)
@@ -324,11 +324,8 @@ func TestTelemetryNilStoreGuardsAndLazyMigration(t *testing.T) {
 	r.Nil(failed)
 
 	// Verify Open() eagerly creates shell_events via migrate(db).
-	store, err := Open(filepath.Join(t.TempDir(), "lazy.db"))
-	r.NoError(err)
-	defer func() {
-		r.NoError(store.Close())
-	}()
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	store := openTestStoreAt(t, path)
 
 	var tableName string
 	r.NoError(store.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='shell_events'`).Scan(&tableName))
@@ -338,7 +335,7 @@ func TestTelemetryNilStoreGuardsAndLazyMigration(t *testing.T) {
 	r.NoError(err)
 	r.Empty(got)
 
-	r.NoError(store.RecordShellEvent(ShellEvent{
+	r.NoError(RecordShellEvent(path, ShellEvent{
 		CWD:      "/greendale",
 		Command:  "true",
 		ExitCode: 0,
@@ -347,4 +344,28 @@ func TestTelemetryNilStoreGuardsAndLazyMigration(t *testing.T) {
 	r.NoError(err)
 	r.Len(got, 1)
 	r.False(got[0].TS.IsZero())
+}
+
+func TestConcurrentShellRecording(t *testing.T) {
+	r := require.New(t)
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	const writers = 12
+	start := make(chan struct{})
+	results := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			<-start
+			results <- RecordShellEvent(path, ShellEvent{Command: fmt.Sprintf("echo Greendale %d", i)})
+		}()
+	}
+	close(start)
+	for range writers {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	store := openTestStoreAt(t, path)
+	events, err := store.RecentShellEvents("", "", writers)
+	r.NoError(err)
+	r.Len(events, writers)
 }

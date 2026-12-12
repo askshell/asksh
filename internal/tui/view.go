@@ -16,9 +16,6 @@ import (
 )
 
 var (
-	youBadgeStyle    = lipgloss.NewStyle().Foreground(lipgloss.Cyan).Bold(true).Reverse(true)
-	agentBadgeStyle  = lipgloss.NewStyle().Foreground(lipgloss.Yellow).Bold(true).Reverse(true)
-	sysBadgeStyle    = lipgloss.NewStyle().Foreground(lipgloss.Blue).Bold(true).Reverse(true)
 	dimStyle         = lipgloss.NewStyle().Foreground(lipgloss.BrightBlack)
 	yellowStyle      = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
 	greenStyle       = lipgloss.NewStyle().Foreground(lipgloss.Green)
@@ -33,213 +30,62 @@ var (
 	promptPanelStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Yellow).Padding(0, 1)
 )
 
-type turnKind int
-
-const (
-	turnUser turnKind = iota
-	turnAgent
-	turnSystem
-)
-
-type uiTurn struct {
-	kind   turnKind
-	events []agent.ConversationEvent
-}
-
-func buildTurns(events []agent.ConversationEvent, streamingText string, pendingTools []agent.PendingToolCall) []uiTurn {
-	var turns []uiTurn
-	var cur *uiTurn
-
-	flush := func() {
-		if cur != nil && len(cur.events) > 0 {
-			turns = append(turns, *cur)
-		}
-		cur = nil
-	}
-	ensureKind := func(k turnKind) {
-		if cur == nil || cur.kind != k {
-			flush()
-			cur = &uiTurn{kind: k}
-		}
-	}
-
-	resultByID := make(map[string]agent.ConversationEvent)
+// renderTurns displays the same event slice used to select the active command.
+func renderTurns(events []agent.ConversationEvent, streaming string, pending []agent.PendingToolCall, width int, frame, status string) string {
+	results := make(map[string]agent.ConversationEvent)
 	for _, ev := range events {
 		if ev.Kind == agent.EventToolResult {
-			resultByID[ev.ToolID] = ev
+			results[ev.ToolID] = ev
 		}
 	}
-	_ = resultByID
+	live := make(map[string]agent.PendingToolCall)
+	for _, call := range pending {
+		live[call.ID] = call
+	}
 
-	for _, ev := range events {
-		switch ev.Kind {
-		case agent.EventUserMessage:
-			ensureKind(turnUser)
-			cur.events = append(cur.events, ev)
-		case agent.EventSkillInvocation:
-			ensureKind(turnUser)
-			display := "/" + ev.SkillName
-			if ev.SkillArgs != "" {
-				display += " " + ev.SkillArgs
-			}
-			cur.events = append(cur.events, agent.ConversationEvent{
-				Kind:    agent.EventUserMessage,
-				Content: display,
-			})
-		case agent.EventAssistantText:
-			if strings.TrimSpace(ev.Content) == "" {
-				continue
-			}
-			ensureKind(turnAgent)
-			cur.events = append(cur.events, ev)
-		case agent.EventToolCall:
-			ensureKind(turnAgent)
-			cur.events = append(cur.events, ev)
-		case agent.EventOutOfBand:
-			ensureKind(turnSystem)
-			cur.events = append(cur.events, ev)
-		case agent.EventSystemContext, agent.EventToolResult:
-			// Tool results are paired onto their ToolCall during rendering.
+	var lines []string
+	addText := func(text string) {
+		if strings.TrimSpace(text) != "" {
+			lines = append(lines, indentLines(renderMarkdown(text, max(20, width-4)), "  "))
 		}
 	}
-
-	if streamingText != "" {
-		ensureKind(turnAgent)
-		cur.events = append(cur.events, agent.ConversationEvent{
-			Kind:    agent.EventAssistantText,
-			Content: streamingText,
-		})
-	}
-	_ = pendingTools
-	flush()
-	return turns
-}
-
-func renderTurns(
-	events []agent.ConversationEvent,
-	streamingText string,
-	pendingTools []agent.PendingToolCall,
-	width int,
-	spinnerFrame string,
-	statusLabel string,
-	showSpinner bool,
-) string {
-	resultByID := make(map[string]agent.ConversationEvent)
-	for _, ev := range events {
-		if ev.Kind == agent.EventToolResult {
-			resultByID[ev.ToolID] = ev
-		}
-	}
-	livePreviewByID := make(map[string]agent.PendingToolCall)
-	for _, pt := range pendingTools {
-		livePreviewByID[pt.ID] = pt
-	}
-
-	turns := buildTurns(events, streamingText, pendingTools)
-	contentWidth := max(20, width-4)
-	blocks := make([]string, 0, len(turns))
-
-	for tIdx, turn := range turns {
-		var b strings.Builder
-		switch turn.kind {
-		case turnUser:
-			b.WriteString(youBadgeStyle.Render(" You "))
-			for _, ev := range turn.events {
-				b.WriteByte('\n')
-				b.WriteString(indentLines(ev.Content, "  "))
-			}
-
-		case turnSystem:
-			b.WriteString(sysBadgeStyle.Render(" System "))
-			for _, ev := range turn.events {
-				b.WriteByte('\n')
-				b.WriteString(indentLines(renderMarkdown(ev.Content, contentWidth), "  "))
-			}
-
-		case turnAgent:
-			b.WriteString(agentBadgeStyle.Render(" asksh "))
-			renderedParts := renderAgentEvents(turn.events, resultByID, livePreviewByID, contentWidth, spinnerFrame)
-			for _, part := range renderedParts {
-				if part == "" {
-					continue
-				}
-				b.WriteString("\n")
-				b.WriteString(part)
-			}
-			if showSpinner && tIdx == len(turns)-1 {
-				b.WriteString("\n\n  ")
-				b.WriteString(boldYellowStyle.Render(spinnerFrame))
-				if statusLabel != "" {
-					b.WriteString(" " + dimStyle.Render(statusLabel))
-				}
-			}
-		}
-		blocks = append(blocks, b.String())
-	}
-
-	if showSpinner && (len(turns) == 0 || turns[len(turns)-1].kind != turnAgent) {
-		var b strings.Builder
-		b.WriteString(agentBadgeStyle.Render(" asksh "))
-		b.WriteString("\n\n  ")
-		b.WriteString(boldYellowStyle.Render(spinnerFrame))
-		if statusLabel != "" {
-			b.WriteString(" " + dimStyle.Render(statusLabel))
-		}
-		blocks = append(blocks, b.String())
-	}
-
-	return strings.Join(blocks, "\n\n")
-}
-
-func renderAgentEvents(
-	events []agent.ConversationEvent,
-	results map[string]agent.ConversationEvent,
-	live map[string]agent.PendingToolCall,
-	width int,
-	spinnerFrame string,
-) []string {
-	var parts []string
-	i := 0
-	for i < len(events) {
+	for i := 0; i < len(events); i++ {
 		ev := events[i]
-		if ev.Kind == agent.EventAssistantText {
-			parts = append(parts, indentLines(renderMarkdown(ev.Content, width), "  "))
-			i++
-			continue
-		}
-		if ev.Kind != agent.EventToolCall {
-			i++
-			continue
-		}
-
-		if sc, ok := ev.AsSuggestedCommand(); ok {
-			parts = append(parts, renderSuggestedCommand(sc))
-			i++
-			continue
-		}
-
-		if p, ok := ev.AsProposedPlan(); ok {
-			parts = append(parts, indentLines(p.FormatSummary(), "  "))
-			i++
-			continue
-		}
-
-		// Group consecutive read_file or shell_history calls.
-		if ev.ToolName == "read_file" || ev.ToolName == "shell_history" {
-			groupName := ev.ToolName
-			var group []agent.ConversationEvent
-			for i < len(events) && events[i].Kind == agent.EventToolCall && events[i].ToolName == groupName {
-				group = append(group, events[i])
-				i++
+		switch ev.Kind {
+		case agent.EventUserMessage, agent.EventSkillInvocation:
+			prompt := ev.Content
+			if ev.Kind == agent.EventSkillInvocation {
+				prompt = strings.TrimSpace("/" + ev.SkillName + " " + ev.SkillArgs)
 			}
-			parts = append(parts, renderToolGroup(groupName, group, results, spinnerFrame))
-			continue
+			lines = append(lines, "  "+cyanStyle.Bold(true).Render("? ")+strings.ReplaceAll(prompt, "\n", "\n    "))
+		case agent.EventAssistantText, agent.EventOutOfBand:
+			addText(ev.Content)
+		case agent.EventToolCall:
+			switch ev.ToolName {
+			case "read_file", "shell_history":
+				start := i
+				for i+1 < len(events) && events[i+1].Kind == agent.EventToolCall && events[i+1].ToolName == ev.ToolName {
+					i++
+				}
+				lines = append(lines, renderToolGroup(ev.ToolName, events[start:i+1], results, frame))
+			case "suggest_command":
+				if sc, ok := ev.AsSuggestedCommand(); ok {
+					lines = append(lines, renderSuggestedCommand(sc))
+				}
+			case "propose_plan":
+				if plan, ok := ev.AsProposedPlan(); ok {
+					lines = append(lines, indentLines(plan.FormatSummary(), "  "))
+				}
+			default:
+				lines = append(lines, renderSingleToolCall(ev, results[ev.ToolID], live[ev.ToolID], frame))
+			}
 		}
-
-		parts = append(parts, renderSingleToolCall(ev, results[ev.ToolID], live[ev.ToolID], spinnerFrame))
-		i++
 	}
-	return parts
+	addText(streaming)
+	if status != "" {
+		lines = append(lines, "  "+boldYellowStyle.Render(frame)+" "+dimStyle.Render(status))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func renderToolGroup(
@@ -459,7 +305,6 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 	lowConf := conf == "low" || conf == "medium" || conf == "med"
 
 	var b strings.Builder
-	b.WriteString("  " + cyanStyle.Render("Suggested command:") + "\n")
 	if isDangerous || lowConf {
 		b.WriteString("  " + yellowStyle.Render("! ") + greenStyle.Render(sc.Command))
 	} else {
@@ -471,7 +316,7 @@ func renderSuggestedCommand(sc agent.SuggestedCommand) string {
 			b.WriteString("\n" + details)
 		}
 	}
-	if details := renderPreflightDetails(sc.Preflight, "  "); details != "" {
+	if details := renderTargets(sc.Preflight, "  "); details != "" {
 		b.WriteString("\n" + details)
 	}
 	if lowConf {
@@ -529,26 +374,33 @@ func renderPreflightDetails(report *permissions.PreflightReport, indent string) 
 			lines = append(lines, indent+dimStyle.Render("└ ")+line)
 		}
 	}
-	if len(report.ExpandedTargets) > 0 {
-		const maxTargetSample = 5
-		countLabel := fmt.Sprintf("%d", len(report.ExpandedTargets))
-		if report.TruncatedTargets {
-			countLabel += "+"
-		}
-		sampleCount := min(maxTargetSample, len(report.ExpandedTargets))
-		samples := make([]string, 0, sampleCount)
-		for _, p := range report.ExpandedTargets[:sampleCount] {
-			samples = append(samples, paths.DisplayFromHome(p))
-		}
-		targetLine := fmt.Sprintf("Targets (%s): %s", countLabel, strings.Join(samples, ", "))
-		if rem := len(report.ExpandedTargets) - sampleCount; rem > 0 {
-			targetLine += fmt.Sprintf(" (+%d more)", rem)
-		} else if report.TruncatedTargets {
-			targetLine += " (truncated)"
-		}
-		lines = append(lines, indent+dimStyle.Render("└ "+targetLine))
+	if targets := renderTargets(report, indent); targets != "" {
+		lines = append(lines, targets)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func renderTargets(report *permissions.PreflightReport, indent string) string {
+	if report == nil || len(report.ExpandedTargets) == 0 {
+		return ""
+	}
+	const maxTargetSample = 5
+	countLabel := fmt.Sprintf("%d", len(report.ExpandedTargets))
+	if report.TruncatedTargets {
+		countLabel += "+"
+	}
+	sampleCount := min(maxTargetSample, len(report.ExpandedTargets))
+	samples := make([]string, 0, sampleCount)
+	for _, p := range report.ExpandedTargets[:sampleCount] {
+		samples = append(samples, paths.DisplayFromHome(p))
+	}
+	targetLine := fmt.Sprintf("Targets (%s): %s", countLabel, strings.Join(samples, ", "))
+	if rem := len(report.ExpandedTargets) - sampleCount; rem > 0 {
+		targetLine += fmt.Sprintf(" (+%d more)", rem)
+	} else if report.TruncatedTargets {
+		targetLine += " (truncated)"
+	}
+	return indent + dimStyle.Render("└ "+targetLine)
 }
 
 func permissionOptionsFor(tc agent.PendingToolCall, scope permissions.ProjectScope) []permOption {
@@ -588,7 +440,7 @@ func renderPermissionPrompt(tc agent.PendingToolCall, scope permissions.ProjectS
 	opts := permissionOptionsFor(tc, scope)
 	var b strings.Builder
 	b.WriteString(boldYellowStyle.Render("Permission required: ") + "Allow assistant to " + tc.Summary + "?\n")
-	if dangerDetails := renderDangerDetails(tc.Danger, tc.DangerNotes, "  "); dangerDetails != "" {
+	if dangerDetails := renderDangerDetails(tc.PermReq.LLMDanger, tc.PermReq.DangerNotes, "  "); dangerDetails != "" {
 		b.WriteString(dangerDetails + "\n")
 	}
 	if details := renderPreflightDetails(tc.Preflight, "  "); details != "" {
@@ -758,32 +610,20 @@ func indentLines(s, prefix string) string {
 	return strings.Join(lines, "\n")
 }
 
-func formatDryRunReport(command string, res sandbox.DryRunResult, runErr error) string {
+func formatDryRunReport(res sandbox.DryRunResult, runErr error) string {
 	const (
 		maxStreamBytes = 2048
 		maxStreamLines = 25
 		maxModFiles    = 20
 	)
 
-	kind := res.SandboxKind
-	if kind == "" {
-		kind = "sandbox"
+	if runErr != nil {
+		return fmt.Sprintf("**Dry-run failed** %s", runErr)
 	}
-	cmd := res.Command
-	if cmd == "" {
-		cmd = command
-	}
-
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Dry-run** `%s` (`%s`, exit %d, %s)", cmd, kind, res.ExitCode, res.Duration.Round(time.Millisecond))
-	if res.Degraded {
-		b.WriteString(" — degraded")
-	}
+	fmt.Fprintf(&b, "**Dry-run** %s · exit %d · %s", res.SandboxKind, res.ExitCode, res.Duration.Round(time.Millisecond))
 	if res.Note != "" {
 		fmt.Fprintf(&b, "\n- Note: %s", res.Note)
-	}
-	if runErr != nil {
-		fmt.Fprintf(&b, "\n- Error: %v", runErr)
 	}
 	if len(res.ModifiedFiles) == 0 {
 		b.WriteString("\n- Modified files: none")

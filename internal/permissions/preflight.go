@@ -46,9 +46,14 @@ type PreflightReport struct {
 
 // AnalyzeCommand parses command with a Bash syntax AST and reports destructive patterns and expanded file targets.
 func AnalyzeCommand(command, workingDir string) PreflightReport {
+	_, report := analyzeCommand(command, workingDir)
+	return report
+}
+
+func analyzeCommand(command, workingDir string) (ParsedCommand, PreflightReport) {
 	report := PreflightReport{Level: RiskLow}
 	if strings.TrimSpace(command) == "" {
-		return report
+		return ParsedCommand{Opaque: true}, report
 	}
 
 	if workingDir == "" {
@@ -63,8 +68,10 @@ func AnalyzeCommand(command, workingDir string) PreflightReport {
 		targetSeen:  make(map[string]struct{}),
 	}
 
-	parsed := ParseShellCommand(command)
-	c.analyzeScript(command, 0)
+	prog, parsed := parseShell(command)
+	if prog != nil {
+		c.walkNode(prog, 0)
+	}
 
 	if parsed.Opaque && !c.hasEval {
 		c.addFinding("opaque_command", "Command contains dynamic or unparseable shell syntax", RiskMedium)
@@ -86,7 +93,7 @@ func AnalyzeCommand(command, workingDir string) PreflightReport {
 		report.ExpandedTargets = c.targets
 	}
 
-	return report
+	return parsed, report
 }
 
 // MergeDanger returns the strictly higher danger level between llmDanger and report.Level,

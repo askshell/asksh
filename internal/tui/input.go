@@ -221,10 +221,9 @@ func (e *editor) recallNext() {
 }
 
 type wrappedLine struct {
-	text       string
-	cursorCol  int // -1 if cursor is not on this wrapped row
-	hasCursor  bool
-	cursorRune string
+	text      string
+	cursorCol int // -1 if cursor is not on this wrapped row
+	hasCursor bool
 }
 
 func (e *editor) Render(width int, active bool) string {

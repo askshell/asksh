@@ -56,12 +56,15 @@ CREATE INDEX IF NOT EXISTS idx_shell_events_ts ON shell_events(ts DESC);
 	return nil
 }
 
-// RecordShellEvent inserts a shell command event and prunes shell_events to at most 2,000 newest rows.
-func (s *Store) RecordShellEvent(ev ShellEvent) error {
-	if s == nil || s.db == nil {
-		return errors.New("session store is not open")
+// RecordShellEvent saves a shell hook event without migrating or indexing
+// unrelated conversations on every command. Keep the latest 2,000 events.
+func RecordShellEvent(dbPath string, ev ShellEvent) error {
+	db, err := openDB(dbPath)
+	if err != nil {
+		return err
 	}
-	if err := migrateTelemetry(s.db); err != nil {
+	defer func() { _ = db.Close() }()
+	if err := migrateTelemetry(db); err != nil {
 		return err
 	}
 
@@ -70,7 +73,7 @@ func (s *Store) RecordShellEvent(ev ShellEvent) error {
 		ts = time.Now()
 	}
 
-	tx, err := s.db.Begin()
+	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("starting shell event tx: %w", err)
 	}
@@ -106,9 +109,6 @@ func (s *Store) RecordShellEvent(ev ShellEvent) error {
 func (s *Store) RecentShellEvents(cwd, vcsRoot string, limit int) ([]ShellEvent, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
-	}
-	if err := migrateTelemetry(s.db); err != nil {
-		return nil, err
 	}
 	if limit <= 0 {
 		limit = defaultRecentShellEvents
@@ -147,9 +147,6 @@ func (s *Store) RecentShellEvents(cwd, vcsRoot string, limit int) ([]ShellEvent,
 func (s *Store) LastFailedShellEvent(cwd, vcsRoot string) (*ShellEvent, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
-	}
-	if err := migrateTelemetry(s.db); err != nil {
-		return nil, err
 	}
 
 	where, args := shellEventScope(cwd, vcsRoot)

@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 
 	"github.com/rselbach/asksh/internal/config"
@@ -73,6 +71,7 @@ type anthropicSSEEvent struct {
 	Delta *struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
+		StopReason  string `json:"stop_reason"`
 		PartialJSON string `json:"partial_json"`
 	} `json:"delta"`
 	Usage *anthropicUsage `json:"usage"`
@@ -146,7 +145,7 @@ func StreamAnthropic(
 		_ = resp.Body.Close()
 	}()
 
-	return parseAnthropicSSE(ctx, resp.Body, ep.Model, emit)
+	return req.parseAnthropicSSE(ctx, resp.Body, ep.Model, emit)
 }
 
 func translateAnthropicMessages(messages []Message) (string, []anthropicMessage) {
@@ -227,22 +226,12 @@ func translateAnthropicTools(defs []ToolDefinition) []anthropicTool {
 	return tools
 }
 
-func parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
-	type accumCall struct {
-		id          string
-		name        string
-		initialJSON string
-		partialJSON strings.Builder
-	}
-
-	accum := make(map[int]*accumCall)
-	var usage Usage
-	var hasUsage bool
-
+func (req ChatRequest) parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
+	var result streamResult
 	err := readSSEEvents(ctx, r, func(eventName, payload string) (bool, error) {
 		var ev anthropicSSEEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return false, nil
+			return false, fmt.Errorf("invalid anthropic event: %w", err)
 		}
 		kind := ev.Type
 		if kind == "" {
@@ -252,8 +241,8 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func
 		switch kind {
 		case "message_start":
 			if ev.Message != nil && ev.Message.Usage != nil {
-				applyAnthropicUsage(&usage, ev.Message.Usage)
-				hasUsage = true
+				applyAnthropicUsage(&result.usage, ev.Message.Usage)
+				result.hasUsage = true
 			}
 		case "content_block_start":
 			if ev.ContentBlock == nil {
@@ -265,15 +254,13 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func
 					emit(StreamEvent{Kind: EventTextDelta, Text: ev.ContentBlock.Text})
 				}
 			case "tool_use":
-				ac := &accumCall{
-					id:   ev.ContentBlock.ID,
-					name: ev.ContentBlock.Name,
+				call := result.call(ev.Index)
+				call.ID = ev.ContentBlock.ID
+				call.Function.Name = ev.ContentBlock.Name
+				call.Function.Arguments = string(ev.ContentBlock.Input)
+				if call.Function.Arguments == "" || call.Function.Arguments == "null" {
+					call.Function.Arguments = "{}"
 				}
-				rawInput := strings.TrimSpace(string(ev.ContentBlock.Input))
-				if rawInput != "" && rawInput != "{}" && rawInput != "null" {
-					ac.initialJSON = rawInput
-				}
-				accum[ev.Index] = ac
 			}
 		case "content_block_delta":
 			if ev.Delta == nil {
@@ -285,19 +272,18 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func
 					emit(StreamEvent{Kind: EventTextDelta, Text: ev.Delta.Text})
 				}
 			case "input_json_delta":
-				ac, ok := accum[ev.Index]
-				if !ok {
-					ac = &accumCall{}
-					accum[ev.Index] = ac
-				}
-				ac.partialJSON.WriteString(ev.Delta.PartialJSON)
+				result.call(ev.Index).fragments.WriteString(ev.Delta.PartialJSON)
 			}
 		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason == "max_tokens" {
+				return false, errors.New("anthropic response reached the token limit")
+			}
 			if ev.Usage != nil {
-				applyAnthropicUsage(&usage, ev.Usage)
-				hasUsage = true
+				applyAnthropicUsage(&result.usage, ev.Usage)
+				result.hasUsage = true
 			}
 		case "message_stop":
+			result.complete = true
 			return true, nil
 		case "error":
 			if ev.Error != nil {
@@ -316,52 +302,7 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, model string, emit func
 		return err
 	}
 
-	if len(accum) > 0 {
-		indices := make([]int, 0, len(accum))
-		for idx := range accum {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
-
-		calls := make([]ToolCall, 0, len(indices))
-		for i, idx := range indices {
-			ac := accum[idx]
-			id := ac.id
-			if id == "" {
-				id = fmt.Sprintf("toolu_%d", i)
-			}
-			args := ac.partialJSON.String()
-			if args == "" {
-				args = ac.initialJSON
-			}
-			if args == "" {
-				args = "{}"
-			}
-			calls = append(calls, ToolCall{
-				ID:   id,
-				Type: "function",
-				Function: ToolCallFunction{
-					Name:      ac.name,
-					Arguments: args,
-				},
-			})
-		}
-		emit(StreamEvent{
-			Kind:      EventToolCallsReady,
-			ToolCalls: calls,
-		})
-	}
-
-	if hasUsage {
-		usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
-		emit(StreamEvent{
-			Kind:  EventUsage,
-			Usage: &usage,
-		})
-	}
-
-	emit(StreamEvent{Kind: EventDone})
-	return nil
+	return result.finish(req.Tools, model, true, emit)
 }
 
 func applyAnthropicUsage(dst *Usage, src *anthropicUsage) {
@@ -431,66 +372,6 @@ func postProviderSSE(
 	}
 
 	return resp, nil
-}
-
-func readSSEEvents(ctx context.Context, r io.Reader, handle func(eventName, payload string) (bool, error)) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	var eventName string
-	var dataLines []string
-
-	flush := func() (bool, error) {
-		if len(dataLines) == 0 {
-			eventName = ""
-			return false, nil
-		}
-		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		name := eventName
-		dataLines = dataLines[:0]
-		eventName = ""
-		if payload == "" {
-			return false, nil
-		}
-		return handle(name, payload)
-	}
-
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
-			done, err := flush()
-			if err != nil {
-				return err
-			}
-			if done {
-				return nil
-			}
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "event:"); ok {
-			eventName = strings.TrimSpace(after)
-			continue
-		}
-		if after, ok := strings.CutPrefix(line, "data:"); ok {
-			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("reading SSE stream: %w", err)
-	}
-
-	_, err := flush()
-	return err
 }
 
 func parseJSONObject(raw string) map[string]any {

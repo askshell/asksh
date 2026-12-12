@@ -140,6 +140,7 @@ func TestE2EHistoryToolToSuggestedCommandAndSQLite(t *testing.T) {
 
 	fsm := agent.NewFSM(cfg, perms, skills.Discover("", ""), tmp, "", "", nil, 0)
 	m := NewModel(fsm, Deps{
+		Hook:          true,
 		SessionID:     "e2e-sess",
 		InitialPrompt: "rerun docker build for arm64",
 		LLMClient:     llm.NewClient(),
@@ -149,11 +150,6 @@ func TestE2EHistoryToolToSuggestedCommandAndSQLite(t *testing.T) {
 		FileTracker:   tools.NewFileReadTracker(),
 		SnapshotStore: tools.NewSnapshotStore(filepath.Join(tmp, "snapshots")),
 		UserShell:     "sh",
-		ResolvedAuthor: func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error) {
-			ep := cfg.ResolveModel(model)
-			key, err := ep.APIKey.Resolve(ctx)
-			return ep, key, err
-		},
 	})
 
 	runCommandsUntilIdleOrQuit(t, m, m.Init())
@@ -166,7 +162,7 @@ func TestE2EHistoryToolToSuggestedCommandAndSQLite(t *testing.T) {
 	// Enter executes the safe suggested command.
 	_, quitCmd := m.Update(keySpecial(tea.KeyEnter))
 	r.NotNil(quitCmd)
-	r.Equal(ExitExecute, m.Result().Kind)
+	r.Equal(agent.ExitExecute, m.Result().Kind)
 	r.Equal(sc.Command, m.Result().Command)
 
 	// Session events persisted cleanly to SQLite.
@@ -345,8 +341,10 @@ func TestE2ERenderPreflightFindingsAndTargets(t *testing.T) {
 	view := m.View().Content
 	r.Contains(view, "Danger:")
 	r.Contains(view, "High")
-	r.Contains(view, "Preflight:")
-	r.Contains(view, "rm_recursive_force")
+	sc, ok := fsm.LatestSuggestedCommand()
+	r.True(ok)
+	r.NotEmpty(sc.Preflight.Findings)
+	r.Equal(1, strings.Count(view, sc.Preflight.Findings[0].Reason))
 	r.Contains(view, "Targets (7):")
 	r.Contains(view, "(+2 more)")
 
@@ -439,11 +437,6 @@ func TestE2EParallelReadOnlyToolsAndCancelBatch(t *testing.T) {
 		InitialPrompt: "run parallel read tools in tui",
 		LLMClient:     llm.NewClient(),
 		UserShell:     "sh",
-		ResolvedAuthor: func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error) {
-			ep := cfg.ResolveModel(model)
-			key, err := ep.APIKey.Resolve(ctx)
-			return ep, key, err
-		},
 	})
 
 	runCommandsUntilIdleOrQuit(t, m, m.Init())
@@ -553,7 +546,7 @@ func TestE2ESlashFix(t *testing.T) {
 	r.Contains(m.View().Content, "No failed command recorded")
 
 	// Record a failed shell command and invoke /fix again.
-	r.NoError(sessStore.RecordShellEvent(session.ShellEvent{
+	r.NoError(session.RecordShellEvent(filepath.Join(tmp, "sessions.db"), session.ShellEvent{
 		TS:         time.Now(),
 		Shell:      "zsh",
 		CWD:        tmp,
@@ -591,11 +584,6 @@ func TestE2ESlashFix(t *testing.T) {
 		SessionID:    "sess-fix",
 		SessionStore: sessStore,
 		LLMClient:    llm.NewClient(),
-		ResolvedAuthor: func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error) {
-			ep := cfg.ResolveModel(model)
-			key, kErr := ep.APIKey.Resolve(ctx)
-			return ep, key, kErr
-		},
 	})
 	mFix.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	mFix.ed.SetValue("/fix")
@@ -618,13 +606,16 @@ func TestE2ESandboxDryRunShortcut(t *testing.T) {
 
 	fsm := agent.NewFSM(&config.Config{Model: "sonnet"}, nil, nil, tmp, "", "", nil, 0)
 	m := NewModel(fsm, Deps{
+		Hook:      true,
 		UserShell: "sh",
 		DryRunFn: func(ctx context.Context, command, workDir, userShell string) (sandbox.DryRunResult, error) {
-			return sandbox.RunDryRunWithOptions(ctx, command, sandbox.Options{
-				WorkingDir:   workDir,
-				UserShell:    userShell,
-				DisableOSBox: true,
-			})
+			r.Equal(tmp, workDir)
+			r.Equal("sh", userShell)
+			r.Contains(command, "study.txt")
+			return sandbox.DryRunResult{
+				SandboxKind: "seatbelt", ModifiedFiles: []string{"study.txt"},
+				Stdout: "Troy Barnes", Stderr: "Abed Nadir",
+			}, ctx.Err()
 		},
 	})
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -641,11 +632,17 @@ func TestE2ESandboxDryRunShortcut(t *testing.T) {
 	}})
 	m.fsm.OnStreamDone()
 	r.Equal(agent.StateIdle, m.fsm.State)
-	r.Contains(m.View().Content, "[s] Dry-run")
-
-	// Pressing 's' runs dry-run asynchronously and keeps original file untouched.
-	_, cmd := m.Update(keyRune('s'))
+	_, typed := m.Update(keyRune('s'))
+	r.Nil(typed)
+	r.Equal("s", m.ed.Value())
+	m.ed.Clear()
+	r.Contains(m.View().Content, "[Alt+S] Dry-run")
+	dryRun := tea.KeyPressMsg{Code: 's', Mod: tea.ModAlt}
+	_, cmd := m.Update(dryRun)
 	r.NotNil(cmd)
+	r.Contains(m.View().Content, "[Esc] Cancel")
+	_, repeat := m.Update(dryRun)
+	r.Nil(repeat)
 	msg := cmd()
 	m.Update(msg)
 
@@ -655,20 +652,22 @@ func TestE2ESandboxDryRunShortcut(t *testing.T) {
 
 	view := m.View().Content
 	r.Contains(view, "Dry-run")
-	r.Contains(view, "tempdir")
+	r.Contains(view, "seatbelt")
 	r.Contains(view, "exit 0")
 	r.Contains(view, "study.txt")
-	r.Contains(view, "simulated stdout")
-	r.Contains(view, "simulated stderr")
+	r.Contains(view, "Troy Barnes")
+	r.Contains(view, "Abed Nadir")
 
-	// Also verify [s] works from StateConfirmDanger.
+	// Also verify [Alt+S] works from StateConfirmDanger.
 	m.Update(keySpecial(tea.KeyEnter))
 	r.Equal(agent.StateConfirmDanger, m.fsm.State)
-	r.Contains(m.View().Content, "[s] Dry-run")
-	_, confirmCmd := m.Update(keyRune('s'))
+	r.Contains(m.View().Content, "[Alt+S] Dry-run")
+	_, confirmCmd := m.Update(dryRun)
 	r.NotNil(confirmCmd)
 	r.Equal(agent.StateIdle, m.fsm.State)
+	m.Update(keySpecial(tea.KeyEsc))
 	m.Update(confirmCmd())
+	r.Contains(m.View().Content, "context canceled")
 }
 
 func TestE2ESlashTargetAndProdPermissions(t *testing.T) {
@@ -697,7 +696,8 @@ ask = ["Shell(ls *)"]
 	r.Equal(agent.StateIdle, m.fsm.State)
 	r.Equal(target.KindSSH, m.deps.Target.Kind())
 	r.Equal("prod", m.deps.Target.Env())
-	r.Equal("ssh://troy@greendale.edu?env=prod", m.deps.SystemContext.Target)
+	_, req := fsm.ChatRequest(m.deps.SystemContext, "", false)
+	r.Contains(req.Messages[0].Content, "Target: ssh://troy@greendale.edu?env=prod")
 	r.Contains(m.View().Content, "[ssh://troy@greendale.edu?env=prod]")
 
 	// Under prod, ls * now prompts for permission instead of auto-allowing.
@@ -709,4 +709,35 @@ ask = ["Shell(ls *)"]
 	}})
 	m.fsm.OnStreamDone()
 	r.Equal(agent.StateAwaitingPermission, m.fsm.State)
+}
+
+func TestSuggestionDestination(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hook   bool
+		target string
+		hint   string
+		want   string
+	}{
+		"standalone":  {false, "local", "[Enter] Print", "pwd"},
+		"remote hook": {true, "ssh://greendale", "Remote", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			fsm := agent.NewFSM(&config.Config{}, nil, nil, t.TempDir(), "", "", nil, 0)
+			fsm.TargetURI = tc.target
+			m := NewModel(fsm, Deps{Hook: tc.hook})
+			fsm.SubmitPrompt("where am I?")
+			fsm.OnToolCallsReady([]llm.ToolCall{{ID: "troy", Function: llm.ToolCallFunction{
+				Name: "suggest_command", Arguments: `{"command":"pwd","danger":"low"}`,
+			}}})
+			fsm.OnStreamDone()
+			r.Contains(m.footerText(), tc.hint)
+			m.Update(keySpecial(tea.KeyEnter))
+			r.Equal(tc.want, m.Result().Command)
+			if tc.hook {
+				m.Update(keySpecial(tea.KeyTab))
+				r.Empty(m.Result().Command)
+			}
+		})
+	}
 }

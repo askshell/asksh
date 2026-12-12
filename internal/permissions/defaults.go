@@ -121,7 +121,7 @@ func isSafeDefaultRead(filePath, workspaceRoot string) bool {
 	return !isSensitiveReadPath(abs) && !isSensitiveReadPath(resolved)
 }
 
-func defaultDecision(req Request, workingDir, workspaceRoot string) Decision {
+func defaultDecision(req evaluation, workspaceRoot string, rules []Rule) Decision {
 	switch req.Kind {
 	case ToolLoadSkill:
 		if !req.HasDynamic {
@@ -136,77 +136,34 @@ func defaultDecision(req Request, workingDir, workspaceRoot string) Decision {
 		}
 		return Ask
 	case ToolShell:
-		if req.IsRemote {
+		if req.IsRemote || isHighLLMDanger(req.LLMDanger) || req.parsed.Opaque ||
+			req.parsed.HasFileWriteRedir || req.report.Level != RiskLow {
 			return Ask
 		}
-		if isDefaultSafeShellCommand(req.Command, workingDir) {
-			if !isHighLLMDanger(req.LLMDanger) {
-				return Allow
+		// Either every stage is explicitly covered or read-only, or the
+		// whole command qualifies for model-based approval.
+		readOnlyOrCovered := true
+		modelApproved := strings.EqualFold(strings.TrimSpace(req.AutoApproveRisk), "low") &&
+			strings.EqualFold(strings.TrimSpace(req.LLMDanger), "low")
+		for _, sub := range req.parsed.Subcommands {
+			sensitive := hasSensitivePathArg(sub.Redirected[1:], req.WorkingDir)
+			if sensitive {
+				modelApproved = false
 			}
-			return Ask
+			if !subcommandMatchedBySpecific(sub, rules) && (sensitive || !isSafeReadOnlySubcommand(sub)) {
+				readOnlyOrCovered = false
+			}
+			if !readOnlyOrCovered && !modelApproved {
+				return Ask
+			}
 		}
-		if isAutoApprovedByLLMRisk(req, workingDir) {
-			return Allow
-		}
-		return Ask
+		return Allow
 	default:
 		return Ask
 	}
 }
 
-func isAutoApprovedByLLMRisk(req Request, workingDir string) bool {
-	if !strings.EqualFold(strings.TrimSpace(req.AutoApproveRisk), "low") {
-		return false
-	}
-	llmLevel, ok := parseLLMDanger(req.LLMDanger)
-	if !ok || llmLevel != RiskLow {
-		return false
-	}
-	if strings.TrimSpace(req.Command) == "" {
-		return false
-	}
-	parsed := ParseShellCommand(req.Command)
-	if parsed.Opaque || len(parsed.Subcommands) == 0 || parsed.HasFileWriteRedir {
-		return false
-	}
-	if AnalyzeCommand(req.Command, workingDir).Level != RiskLow {
-		return false
-	}
-	for _, sub := range parsed.Subcommands {
-		if len(sub.Redirected) > 1 && hasSensitivePathArg(sub.Redirected[1:], workingDir) {
-			return false
-		}
-	}
-	return true
-}
-
-func isDefaultSafeShellCommand(command, workingDir string) bool {
-	if strings.TrimSpace(command) == "" {
-		return false
-	}
-	parsed := ParseShellCommand(command)
-	if parsed.Opaque || len(parsed.Subcommands) == 0 || parsed.HasFileWriteRedir {
-		return false
-	}
-	if AnalyzeCommand(command, workingDir).Level != RiskLow {
-		return false
-	}
-	for _, sub := range parsed.Subcommands {
-		if !isSafeReadOnlySubcommand(sub, workingDir) {
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeReadOnlySubcommand(sub Subcommand, workingDir string) bool {
-	if len(sub.Words) == 0 {
-		return false
-	}
-	if hasSensitivePathArg(sub.Redirected[1:], workingDir) {
-		return false
-	}
-
+func isSafeReadOnlySubcommand(sub Subcommand) bool {
 	base := filepath.Base(sub.Words[0])
 	args := sub.Words[1:]
 	if safeReadOnlyCommands[base] {

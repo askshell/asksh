@@ -2,21 +2,21 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/copilotauth"
-	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/llm"
 	"github.com/rselbach/asksh/internal/memory"
@@ -57,7 +57,7 @@ func TestWriteSetupSuccess(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := require.New(t)
 			var buf bytes.Buffer
-			writeSetupSuccess(&buf, cfgPath, tc.userShell, tc.showShellHint)
+			r.NoError(writeSetupSuccess(&buf, cfgPath, tc.userShell, tc.showShellHint))
 			r.Equal(tc.want, buf.String())
 		})
 	}
@@ -655,7 +655,12 @@ url = "http://127.0.0.1:1/unreachable"
 	r.Equal("fly status\n", out.String())
 }
 
-func TestRunDryRunAndTargetFlags(t *testing.T) {
+func TestRunDryRun(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("bwrap"); err != nil {
+			t.Skip(err)
+		}
+	}
 	r := require.New(t)
 	work := t.TempDir()
 	r.NoError(os.WriteFile(filepath.Join(work, "roster.txt"), []byte("Troy Barnes\n"), 0o600))
@@ -680,6 +685,11 @@ func TestRunDryRunAndTargetFlags(t *testing.T) {
 
 	r.Error(runDryRun(nil, &bytes.Buffer{}))
 
+}
+
+func TestTargetFlags(t *testing.T) {
+	r := require.New(t)
+	work := t.TempDir()
 	// --target validation and propagation on runInlineWithIO and fix.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -734,149 +744,15 @@ func TestRunDryRunAndTargetFlags(t *testing.T) {
 	}, devNull, &bytes.Buffer{}))
 }
 
-func TestDaemonRecordPromptBGWatchAndJobs(t *testing.T) {
-	r := require.New(t)
-	shortDir, err := os.MkdirTemp("/tmp", "asksh-cli-*")
-	r.NoError(err)
-	t.Cleanup(func() {
-		_ = os.RemoveAll(shortDir)
-	})
-
-	cfgDir := filepath.Join(shortDir, "cfg")
-	dataDir := filepath.Join(shortDir, "data")
-	workDir := filepath.Join(shortDir, "repo")
-	r.NoError(os.MkdirAll(cfgDir, 0o755))
-	r.NoError(os.MkdirAll(workDir, 0o755))
-
-	t.Setenv("HOME", shortDir)
-	t.Setenv("ASKSH_CONFIG_DIR", cfgDir)
-	t.Setenv("ASKSH_DATA_DIR", dataDir)
-	t.Chdir(workDir)
-
-	// When daemon is down, status reports stopped, prompt is empty, stop is idempotent, and record falls back to SQLite.
-	var statusBuf bytes.Buffer
-	r.NoError(runDaemon([]string{"status"}, &statusBuf))
-	r.Contains(statusBuf.String(), "stopped")
-
-	var promptBuf bytes.Buffer
-	r.NoError(runPrompt(nil, &promptBuf))
-	r.Empty(promptBuf.String())
-
-	var stopBuf bytes.Buffer
-	r.NoError(runDaemon([]string{"stop"}, &stopBuf))
-	r.Contains(stopBuf.String(), "not running")
-
-	r.NoError(runRecord([]string{"--shell", "zsh", "--exit", "0", "--cmd", "echo fallback-sqlite"}))
-
-	// Mock LLM server for BG and Watch diagnosis jobs.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Greendale study room checked.\"}}]}\n\n")
-		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bg\",\"type\":\"function\",\"function\":{\"name\":\"suggest_command\",\"arguments\":\"{\\\"command\\\":\\\"echo diagnosed\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}]}}]}\n\n")
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	t.Setenv("ASKSH_BASE_URL", srv.URL+"/v1")
-	t.Setenv("ASKSH_API_KEY", "test-key")
-	t.Setenv("ASKSH_MODEL", "troy-model")
-
-	// Start askshd server using the production wiring (single session.Store, PID file, RunBG, DiagnoseWatch).
-	sessStore, err := session.Open(paths.SessionsDBPath())
-	r.NoError(err)
-	defer func() {
-		_ = sessStore.Close()
-	}()
-
-	dSrv, err := daemon.NewServer(newDaemonOptions(sessStore))
-	r.NoError(err)
-	ctx, cancel := context.WithCancel(t.Context())
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- dSrv.Serve(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		_ = dSrv.Close()
-		<-serveDone
-	})
-
-	// Running status shows running daemon.
-	statusBuf.Reset()
-	r.NoError(runDaemon([]string{"status"}, &statusBuf))
-	r.Contains(statusBuf.String(), "running")
-
-	// asksh record now sends telemetry through the daemon socket into the single SQLite store.
-	r.NoError(runRecord([]string{"--shell", "zsh", "--exit", "0", "--cmd", "echo via-daemon"}))
-	recent, err := sessStore.RecentShellEvents(workDir, "", 10)
-	r.NoError(err)
-	r.Len(recent, 2)
-	r.Equal("echo via-daemon", recent[0].Command)
-	r.Equal("echo fallback-sqlite", recent[1].Command)
-
-	// asksh bg queues background job wired to headless.Run.
-	var bgBuf bytes.Buffer
-	r.NoError(runBG([]string{"inspect", "study", "room"}, &bgBuf))
-	r.Contains(bgBuf.String(), "Started background job ")
-
-	// asksh watch starts watch job with --on-fail.
-	var watchBuf bytes.Buffer
-	r.NoError(runWatch([]string{"--cmd", "echo watch-fail >&2; exit 2", "--interval", "1s", "--on-fail", "explain watch failure"}, &watchBuf))
-	r.Contains(watchBuf.String(), "Started watch job ")
-
-	// Wait for BG job completion and watch diagnosis.
-	client := daemon.NewClient(paths.DaemonSocketPath())
-	defer client.Close()
-
-	var bgID, watchID string
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		jobs, listErr := client.ListJobs(t.Context())
-		if listErr == nil && len(jobs) == 2 {
-			var bgDone, watchDiag bool
-			for _, j := range jobs {
-				if j.Kind == daemon.JobBG && j.Status == daemon.JobDone {
-					bgID = j.ID
-					bgDone = true
-				}
-				if j.Kind == daemon.JobWatch && j.Diagnosis != "" {
-					watchID = j.ID
-					watchDiag = true
-				}
-			}
-			if bgDone && watchDiag {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
+func TestRetiredCommandsDoNotBecomePrompts(t *testing.T) {
+	t.Setenv("ASKSH_DATA_DIR", t.TempDir())
+	t.Setenv("ASKSH_CONFIG_DIR", t.TempDir())
+	for _, name := range []string{"daemon", "bg", "watch", "jobs", "prompt"} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			r.ErrorContains(run([]string{name}), name+" has been removed")
+		})
 	}
-	r.NotEmpty(bgID)
-	r.NotEmpty(watchID)
-
-	// asksh prompt reports the active watch + alert badge.
-	promptBuf.Reset()
-	r.NoError(runPrompt(nil, &promptBuf))
-	r.Contains(promptBuf.String(), "[asksh: 1 watch, 1 alert]")
-
-	// asksh jobs list, logs, and cancel.
-	var jobsOut bytes.Buffer
-	r.NoError(runJobs([]string{"list"}, &jobsOut))
-	r.Contains(jobsOut.String(), bgID)
-	r.Contains(jobsOut.String(), watchID)
-
-	var logsOut bytes.Buffer
-	r.NoError(runJobs([]string{"logs", bgID}, &logsOut))
-	r.Contains(logsOut.String(), "Greendale study room checked.")
-	r.Contains(logsOut.String(), "echo diagnosed")
-
-	var watchLogs bytes.Buffer
-	r.NoError(runJobs([]string{"logs", watchID}, &watchLogs))
-	r.Contains(watchLogs.String(), "Diagnosis:")
-	r.Contains(watchLogs.String(), "Greendale study room checked.")
-
-	var cancelOut bytes.Buffer
-	r.NoError(runJobs([]string{"cancel", watchID}, &cancelOut))
-	r.Contains(cancelOut.String(), "Cancelled job "+watchID)
 }
 
 func TestRunAuthCopilot(t *testing.T) {

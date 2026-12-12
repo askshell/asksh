@@ -203,9 +203,9 @@ func TestStreamAnthropicTextToolCallsAndUsage(t *testing.T) {
 			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Troy and \"}}\n\n",
 			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Abed \"}}\n\n",
 			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"suggest_command\",\"input\":{}}}\n\n",
-			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\"}}\n\n",
-			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" /greendale\\\",\\\"danger\\\":\\\"low\\\",\\\"confidence\\\":\\\"high\\\"}\"}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"study\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"group.txt\\\"}\"}}\n\n",
 			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
 			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_02\",\"name\":\"read_file\",\"input\":{\"file_path\":\"studyroom.txt\"}}}\n\n",
 			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
@@ -245,7 +245,7 @@ func TestStreamAnthropicTextToolCallsAndUsage(t *testing.T) {
 			{Role: "tool", ToolCallID: "call_troy", Content: "20 blankets"},
 			{Role: "tool", ToolCallID: "call_abed", Content: "15 pillows"},
 		},
-		Tools: ToolDefinitions(config.Capabilities{}, false, false),
+		Tools: append(ResponseTools(), NewTool("read_file", "Read file", map[string]any{"file_path": map[string]any{"type": "string"}}, "file_path")),
 	}
 
 	var text string
@@ -300,8 +300,8 @@ func TestStreamAnthropicTextToolCallsAndUsage(t *testing.T) {
 	r.Equal("Troy and Abed ", text)
 	r.Len(calls, 2)
 	r.Equal("toolu_01", calls[0].ID)
-	r.Equal("suggest_command", calls[0].Function.Name)
-	r.JSONEq(`{"command":"ls /greendale","danger":"low","confidence":"high"}`, calls[0].Function.Arguments)
+	r.Equal("read_file", calls[0].Function.Name)
+	r.JSONEq(`{"file_path":"studygroup.txt"}`, calls[0].Function.Arguments)
 	r.Equal("toolu_02", calls[1].ID)
 	r.Equal("read_file", calls[1].Function.Name)
 	r.JSONEq(`{"file_path":"studyroom.txt"}`, calls[1].Function.Arguments)
@@ -409,7 +409,7 @@ func TestStreamGeminiTextToolCallsAndUsage(t *testing.T) {
 			},
 			{Role: "tool", ToolCallID: "call_annie", Content: `{"lines":["spanish 101"]}`},
 		},
-		Tools: ToolDefinitions(config.Capabilities{}, false, false),
+		Tools: ResponseTools(),
 	}
 
 	var text string
@@ -690,7 +690,7 @@ func TestStreamResponsesTextToolCallsAndUsage(t *testing.T) {
 			},
 			{Role: "tool", ToolCallID: "call_prev", Content: "dean pelton notes"},
 		},
-		Tools: ToolDefinitions(config.Capabilities{}, false, false),
+		Tools: ResponseTools(),
 	}
 
 	var text string
@@ -768,4 +768,97 @@ func TestStreamResponsesFailedEvent(t *testing.T) {
 	}, nil)
 	r.Error(err)
 	r.Contains(err.Error(), "darkest timeline")
+}
+
+func TestResponsesRequiresCompletion(t *testing.T) {
+	const call = "data: " + `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"abed","name":"suggest_command","arguments":"{\"command\":\"pwd\"}"}}` + "\n\n"
+	for name, tc := range map[string]struct {
+		end       string
+		wantCalls int
+	}{
+		"complete":     {end: `{"type":"response.completed","response":{"status":"completed"}}`, wantCalls: 1},
+		"incomplete":   {end: `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`},
+		"disconnected": {},
+		"malformed":    {end: `{"type":`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			stream := call
+			if tc.end != "" {
+				stream += "data: " + tc.end + "\n\n"
+			}
+			var calls []ToolCall
+			var done bool
+			err := (ChatRequest{Tools: ResponseTools()}).parseResponsesSSE(t.Context(), strings.NewReader(stream), "codex", false, func(ev StreamEvent) {
+				calls = append(calls, ev.ToolCalls...)
+				done = done || ev.Kind == EventDone
+			})
+			r.Len(calls, tc.wantCalls)
+			r.Equal(tc.wantCalls > 0, done)
+			if done {
+				r.NoError(err)
+			} else {
+				r.Error(err)
+			}
+		})
+	}
+}
+
+func TestInterruptedToolStreams(t *testing.T) {
+	req := ChatRequest{Tools: []ToolDefinition{NewTool("shell_history", "Search shell history", nil)}}
+	for name, tc := range map[string]struct {
+		parse func(context.Context, io.Reader, string, func(StreamEvent)) error
+		data  string
+	}{
+		"chat": {func(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
+			return req.parseSSEStream(ctx, r, model, true, emit)
+		}, `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"shell_history","arguments":"{}"}}]}}]}`},
+		"anthropic": {req.parseAnthropicSSE, `{"type":"content_block_start","content_block":{"type":"tool_use","name":"shell_history","input":{}}}`},
+		"gemini":    {req.parseGeminiSSE, `{"candidates":[{"content":{"parts":[{"functionCall":{"name":"shell_history","args":{}}}]}}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := tc.parse(t.Context(), strings.NewReader("data: "+tc.data+"\n\n"), "abed", func(ev StreamEvent) {
+				t.Errorf("unexpected event %v", ev.Kind)
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestCompletedResponseReplacesPreview(t *testing.T) {
+	const preview = `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"troy","name":"suggest_command","arguments":"{\"command\":\"pwd\"}"}}`
+	const suggestion = `{"type":"function_call","call_id":"abed","name":"suggest_command","arguments":"{\"command\":\"ls\"}"}`
+	const inspection = `{"type":"function_call","call_id":"troy","name":"read_file","arguments":"{}"}`
+	for name, tc := range map[string]struct {
+		output    string
+		wantError bool
+		wantCalls int
+	}{
+		"final command":                   {suggestion, false, 1},
+		"withdrawn":                       {"", false, 0},
+		"blank command":                   {strings.Replace(suggestion, "ls", "  ", 1), true, 0},
+		"duplicate id":                    {inspection + "," + inspection, true, 0},
+		"two suggestions":                 {suggestion + "," + strings.Replace(suggestion, "abed", "troy", 1), true, 0},
+		"invalid second call":             {inspection + `,{"type":"function_call","call_id":"abed","name":"read_file","arguments":"{"}`, true, 0},
+		"mixed suggestion and inspection": {suggestion + "," + inspection, true, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			req := ChatRequest{Tools: append(ResponseTools(), NewTool("read_file", "Read file", nil))}
+			input := preview + "\n\ndata: " + `{"type":"response.completed","response":{"status":"completed","output":[` + tc.output + `]}}` + "\n\n"
+			var calls []ToolCall
+			var done bool
+			err := req.parseResponsesSSE(t.Context(), strings.NewReader(input), "codex", false, func(ev StreamEvent) {
+				calls = append(calls, ev.ToolCalls...)
+				done = done || ev.Kind == EventDone
+			})
+			r.Equal(tc.wantError, err != nil)
+			r.Equal(!tc.wantError, done)
+			r.Len(calls, tc.wantCalls)
+			if len(calls) > 0 {
+				r.Equal("abed", calls[0].ID)
+				r.JSONEq(`{"command":"ls"}`, calls[0].Function.Arguments)
+			}
+		})
+	}
 }

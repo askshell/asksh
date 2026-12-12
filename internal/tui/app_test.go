@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,7 @@ func TestHeadlessPromptStreamingAndInsert(t *testing.T) {
 		},
 	}
 	fsm := agent.NewFSM(cfg, nil, skills.Discover("", ""), t.TempDir(), "", "", nil, 0)
-	m := NewModel(fsm, Deps{})
+	m := NewModel(fsm, Deps{Hook: true})
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 	// Slash autocomplete appears for "/mo" and Tab expands "/model ".
@@ -76,14 +77,14 @@ func TestHeadlessPromptStreamingAndInsert(t *testing.T) {
 
 	view := m.View().Content
 	r.Contains(view, "kubectl get pods -A")
-	r.Contains(view, "[Enter] Execute suggested command")
+	r.Contains(view, "[Enter] Run")
 
 	// Tab on empty input exits with ExitInsert.
 	_, quitCmd := m.Update(keySpecial(tea.KeyTab))
 	r.NotNil(quitCmd)
-	r.Equal(ExitInsert, m.Result().Kind)
+	r.Equal(agent.ExitInsert, m.Result().Kind)
 	r.Equal("kubectl get pods -A", m.Result().Command)
-	r.NotContains(m.View().Content, "[Enter] Execute suggested command")
+	r.NotContains(m.View().Content, "[Enter] Run")
 }
 
 func TestHeadlessPermissionSelectionAndSlashNew(t *testing.T) {
@@ -454,4 +455,37 @@ func TestLLMDangerPromptRenderingAndOptions(t *testing.T) {
 		r.Contains(view, "Creates a local commit")
 		r.Contains(view, "Always allow")
 	})
+}
+
+func TestFollowUpWithoutCommand(t *testing.T) {
+	for name, key := range map[string]tea.KeyPressMsg{"run": keySpecial(tea.KeyEnter), "insert": keySpecial(tea.KeyTab)} {
+		t.Run(name, func(t *testing.T) {
+			r := require.New(t)
+			fsm := agent.NewFSM(&config.Config{}, nil, nil, t.TempDir(), "", "", nil, 0)
+			m := NewModel(fsm, Deps{Hook: true})
+			fsm.SubmitPrompt("list Go files")
+			fsm.OnToolCallsReady([]llm.ToolCall{{ID: "abed", Function: llm.ToolCallFunction{Name: "suggest_command", Arguments: `{"command":"ls *.go","danger":"low"}`}}})
+			fsm.OnStreamDone()
+			r.Contains(m.View().Content, "ls *.go")
+			m.ed.SetValue("what does the star mean?")
+			m.Update(keySpecial(tea.KeyEnter))
+			fsm.OnTextDelta("It matches any sequence of characters.")
+			fsm.OnStreamDone()
+			r.NotContains(m.View().Content, "ls *.go")
+			m.Update(key)
+			r.Empty(m.Result().Command)
+		})
+	}
+}
+
+func TestTypeAfterError(t *testing.T) {
+	r := require.New(t)
+	fsm := agent.NewFSM(&config.Config{}, nil, nil, t.TempDir(), "", "", nil, 0)
+	m := NewModel(fsm, Deps{})
+	fsm.SubmitPrompt("list files")
+	fsm.OnStreamError(io.ErrUnexpectedEOF)
+	_, cmd := m.Update(keyRune('r'))
+	r.Nil(cmd)
+	r.Equal("r", m.ed.Value())
+	r.Contains(m.footerText(), "Send")
 }

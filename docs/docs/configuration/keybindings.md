@@ -15,10 +15,9 @@ With [shell integration](../guide/shell-integration.md) loaded in `zsh`, `bash` 
 
 | Key | Behavior |
 |---|---|
-| `Enter` | Sends your prompt; when input is empty, runs the suggested command (or arms/confirms danger confirmation), or exits if no suggestion is pending; in error state, retries |
-| `Tab` | Accepts the top `/command` autocomplete match; when input is empty, inserts the suggested command onto your shell prompt without running it |
-| `s` | When input is empty and the suggested command is rated `medium` or `high` danger, dry-runs it in the [ephemeral sandbox](../guide/targets-and-sandbox.md#dry-run-sandbox) |
-| `r` | When in error state with empty input, retries the last stream |
+| `Enter` | Send a prompt. With empty input, run or confirm the current local suggestion through the hook, print it in standalone mode, or retry after an error. |
+| `Tab` | Complete a slash command or put a local suggestion on your shell line for editing. |
+| `Alt+S` | With empty input, try a medium- or high-risk local suggestion in the [dry-run sandbox](../guide/targets-and-sandbox.md#dry-run-sandbox). |
 | `Shift+Enter` / `Ctrl+J` | Inserts a newline in the input box |
 | `Up` / `Down` | Moves across lines, or recalls prior prompts at the top or bottom line |
 | `Left` / `Right` | Moves cursor horizontally |

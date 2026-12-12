@@ -442,6 +442,13 @@ func TestRunExecuteDangerPoliciesAndCapture(t *testing.T) {
 			wantStdout:   "pop pop",
 			wantStderr:   "dean warning",
 		},
+		"output contains a section label": {
+			command:      `printf 'Troy\n\nstderr:\nAbed'; printf 'Dean' >&2`,
+			danger:       "low",
+			wantExecuted: true,
+			wantStdout:   "Troy\n\nstderr:\nAbed",
+			wantStderr:   "Dean",
+		},
 		"medium danger executes without yolo": {
 			command:      "printf 'chang'; exit 3",
 			danger:       "medium",
@@ -1043,4 +1050,29 @@ allow = ["Shell(uptime)"]
 	r.Len(executedRemote, 2) // 1 execute_shell_command + 1 Execute suggested command (read_file was denied by [targets.prod])
 	r.Contains(executedRemote[0], "ssh -o BatchMode=yes troy@greendale.edu")
 	r.Contains(executedRemote[1], "uname -a")
+}
+
+func TestDisabledToolCannotRunEvenWithYolo(t *testing.T) {
+	r := require.New(t)
+	work := t.TempDir()
+	var turns atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turns.Add(1) == 1 {
+			_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"troy","function":{"name":"execute_shell_command","arguments":"{\"command\":\"echo Abed > study.txt\",\"danger\":\"medium\"}"}}]}}]}`)
+			_, _ = fmt.Fprintln(w)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	disabled := false
+	_, err := Run(t.Context(), Options{
+		Prompt: "where is the study group?", WorkingDir: work, Yolo: true, LLMClient: llm.NewClient(),
+		Config: &config.Config{BaseURL: srv.URL, Model: "greendale", APIKey: config.SecretSource{Literal: "abed"},
+			Capabilities: config.Capabilities{EnableCommandExecution: &disabled}},
+	})
+	r.NoFileExists(filepath.Join(work, "study.txt"))
+	r.ErrorContains(err, "execute_shell_command")
+	r.Equal(int32(1), turns.Load())
 }

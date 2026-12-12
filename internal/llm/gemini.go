@@ -59,7 +59,8 @@ type geminiTool struct {
 
 type geminiSSEChunk struct {
 	Candidates []struct {
-		Content *geminiContent `json:"content"`
+		FinishReason string         `json:"finishReason"`
+		Content      *geminiContent `json:"content"`
 	} `json:"candidates"`
 	UsageMetadata *struct {
 		PromptTokenCount        int `json:"promptTokenCount"`
@@ -124,7 +125,7 @@ func StreamGemini(
 		_ = resp.Body.Close()
 	}()
 
-	return parseGeminiSSE(ctx, resp.Body, ep.Model, emit)
+	return req.parseGeminiSSE(ctx, resp.Body, ep.Model, emit)
 }
 
 func translateGeminiMessages(messages []Message) (*geminiContent, []geminiContent) {
@@ -210,25 +211,29 @@ func wrapGeminiToolResponse(content string) map[string]any {
 	return map[string]any{"output": content}
 }
 
-func parseGeminiSSE(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
-	var calls []ToolCall
-	var usage Usage
-	var hasUsage bool
-
+func (req ChatRequest) parseGeminiSSE(ctx context.Context, r io.Reader, model string, emit func(StreamEvent)) error {
+	var result streamResult
 	err := readSSEEvents(ctx, r, func(_, payload string) (bool, error) {
 		if payload == "[DONE]" {
+			result.complete = true
 			return true, nil
 		}
 
 		var chunk geminiSSEChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			return false, nil
+			return false, fmt.Errorf("invalid gemini event: %w", err)
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
 			return false, errors.New(chunk.Error.Message)
 		}
 
 		for _, cand := range chunk.Candidates {
+			if cand.FinishReason != "" {
+				if cand.FinishReason != "STOP" {
+					return false, fmt.Errorf("gemini response stopped: %s", cand.FinishReason)
+				}
+				result.complete = true
+			}
 			if cand.Content == nil {
 				continue
 			}
@@ -240,53 +245,31 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, model string, emit func(St
 					})
 				}
 				if part.FunctionCall != nil {
-					id := part.FunctionCall.ID
-					if id == "" {
-						id = fmt.Sprintf("call_%d", len(calls))
+					call := result.call(len(result.calls))
+					call.ID = part.FunctionCall.ID
+					call.Function.Name = part.FunctionCall.Name
+					args, err := json.Marshal(part.FunctionCall.Args)
+					if err != nil {
+						return false, err
 					}
-					argsBytes, err := json.Marshal(part.FunctionCall.Args)
-					if err != nil || string(argsBytes) == "null" {
-						argsBytes = []byte("{}")
+					call.Function.Arguments = string(args)
+					if part.FunctionCall.Args == nil {
+						call.Function.Arguments = "{}"
 					}
-					calls = append(calls, ToolCall{
-						ID:   id,
-						Type: "function",
-						Function: ToolCallFunction{
-							Name:      part.FunctionCall.Name,
-							Arguments: string(argsBytes),
-						},
-					})
 				}
 			}
 		}
 
 		if chunk.UsageMetadata != nil {
-			usage.PromptTokens = chunk.UsageMetadata.PromptTokenCount
-			usage.CompletionTokens = chunk.UsageMetadata.CandidatesTokenCount
-			usage.CachedTokens = chunk.UsageMetadata.CachedContentTokenCount
-			hasUsage = true
+			result.usage.PromptTokens = chunk.UsageMetadata.PromptTokenCount
+			result.usage.CompletionTokens = chunk.UsageMetadata.CandidatesTokenCount
+			result.usage.CachedTokens = chunk.UsageMetadata.CachedContentTokenCount
+			result.hasUsage = true
 		}
 		return false, nil
 	})
 	if err != nil {
 		return err
 	}
-
-	if len(calls) > 0 {
-		emit(StreamEvent{
-			Kind:      EventToolCallsReady,
-			ToolCalls: calls,
-		})
-	}
-
-	if hasUsage {
-		usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
-		emit(StreamEvent{
-			Kind:  EventUsage,
-			Usage: &usage,
-		})
-	}
-
-	emit(StreamEvent{Kind: EventDone})
-	return nil
+	return result.finish(req.Tools, model, true, emit)
 }

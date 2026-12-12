@@ -255,6 +255,8 @@ type Outcome struct {
 	EditPreview  *EditPreview
 	WritePreview *WritePreview
 	ShellPreview []string
+	Stdout       string
+	Stderr       string
 	ExitCode     *int
 	Interrupted  string
 }

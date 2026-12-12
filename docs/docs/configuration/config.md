@@ -108,7 +108,7 @@ For `provider = "copilot"`, `asksh` exchanges your OAuth token stored in `~/.loc
     model = "deepseek-chat"
     ```
 
-=== "Ollama"
+=== "Custom local endpoint"
 
     ```toml
     base_url = "http://localhost:11434/v1"
@@ -117,7 +117,7 @@ For `provider = "copilot"`, `asksh` exchanges your OAuth token stored in `~/.loc
 
 ## `[capabilities]`
 
-Controls which built-in client tools are offered to the model:
+Asksh rejects calls to tools it did not offer for that request. These settings control the built-in tools available to the model.
 
 | Key | Default | Controlled tools |
 |---|---|---|
@@ -149,7 +149,7 @@ model = "anthropic/claude-sonnet-4"
 
 [[models]]
 alias = "local"
-name = "Local Ollama"
+name = "Local endpoint"
 description = "Qwen 2.5 Coder on localhost"
 provider = "openai"
 tier = "fast"

@@ -27,28 +27,26 @@ const (
 
 // Options configures a non-interactive headless run.
 type Options struct {
-	Prompt          string
-	StdinText       string
-	Model           string
-	WorkingDir      string
-	VCSRoot         string
-	UserShell       string
-	Target          target.Target
-	Execute         bool
-	JSONOutput      bool
-	Yolo            bool
-	Config          *config.Config
-	Permissions     *permissions.Resolver
-	Skills          *skills.Registry
-	ToolRegistry    *tools.Registry
-	LLMClient       *llm.Client
-	SystemContext   llm.SystemContext
-	HistoryStore    *history.Store
-	SessionStore    *session.Store
-	SessionID       string
-	FileTracker     *tools.FileReadTracker
-	SnapshotStore   *tools.SnapshotStore
-	ResolveEndpoint func(context.Context, string) (config.ResolvedEndpoint, string, error)
+	Prompt        string
+	StdinText     string
+	Model         string
+	WorkingDir    string
+	VCSRoot       string
+	UserShell     string
+	Target        target.Target
+	Execute       bool
+	Yolo          bool
+	Config        *config.Config
+	Permissions   *permissions.Resolver
+	Skills        *skills.Registry
+	ToolRegistry  *tools.Registry
+	LLMClient     *llm.Client
+	SystemContext llm.SystemContext
+	HistoryStore  *history.Store
+	SessionStore  *session.Store
+	SessionID     string
+	FileTracker   *tools.FileReadTracker
+	SnapshotStore *tools.SnapshotStore
 }
 
 // Result holds the outcome of a headless run.
@@ -104,7 +102,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	r := &runner{
 		opts:    opts,
-		cfg:     cfg,
 		fsm:     fsm,
 		tracker: tracker,
 		target:  tgt,
@@ -157,7 +154,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 	res.Executed = true
 	res.ExitCode = outcome.ExitCode
-	res.Stdout, res.Stderr = parseShellOutcome(outcome)
+	res.Stdout, res.Stderr = outcome.Stdout, outcome.Stderr
+	if outcome.Interrupted != "" {
+		res.Stderr = strings.TrimPrefix(res.Stderr+"\n"+outcome.Interrupted, "\n")
+	}
 	return res, nil
 }
 
@@ -192,7 +192,6 @@ func FormatOutput(res Result, jsonOut bool) (string, error) {
 
 type runner struct {
 	opts      Options
-	cfg       *config.Config
 	fsm       *agent.FSM
 	tracker   *tools.FileReadTracker
 	target    target.Target
@@ -285,21 +284,8 @@ func (r *runner) handleEffect(ctx context.Context, eff agent.Effect) ([]agent.Ef
 		}
 		return nil, false, nil
 
-	case agent.EffectSavePermission:
-		if eff.PermFile != "" {
-			_ = permissions.WriteRule(eff.PermFile, eff.PermRule, "allow")
-			if resolved, err := permissions.NewResolver(r.fsm.WorkingDir, r.fsm.GlobalPermPath); err == nil {
-				r.fsm.Permissions = resolved
-			}
-		}
-		return nil, false, nil
-
 	case agent.EffectStartStream:
 		next, err := r.runStream(ctx)
-		return next, false, err
-
-	case agent.EffectExecuteTool:
-		next, err := r.executeToolBatch(ctx, []agent.PendingToolCall{eff.Tool})
 		return next, false, err
 
 	case agent.EffectFix:
@@ -368,55 +354,15 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 		return nil, fmt.Errorf("exceeded maximum stream turns (%d)", maxStreamTurns)
 	}
 
-	activeModel := r.fsm.EffectiveModel(strings.TrimSpace(r.opts.SystemContext.CurrentBuffer) != "")
-	ep, apiKey, err := r.resolveEndpoint(ctx, activeModel)
-	if err != nil {
-		r.persistEffects(r.fsm.OnStreamError(err))
-		return nil, err
-	}
-
-	sysCtx := r.opts.SystemContext
-	if r.fsm.TargetURI != "" && r.fsm.TargetURI != string(target.KindLocal) {
-		sysCtx.Target = r.fsm.TargetURI
-	} else {
-		sysCtx.Target = ""
-	}
-	if len(sysCtx.Skills) == 0 && r.opts.Skills != nil {
-		sysCtx.Skills, sysCtx.SkillsOverflow = r.opts.Skills.ModelSummaries(skills.DefaultBudgetChars)
-	}
-
-	sysPrompt := llm.BuildSystemPrompt(sysCtx)
-	msgs := make([]llm.Message, 0, 1+len(r.fsm.Events))
-	msgs = append(msgs, llm.Message{Role: "system", Content: sysPrompt})
-	msgs = append(msgs, agent.EventsToLLMMessages(r.fsm.Events, agent.DefaultContextMaxChars)...)
-
-	hasHistory := r.opts.HistoryStore != nil
-	hasSkills := false
-	if r.opts.Skills != nil {
-		summaries, _ := r.opts.Skills.ModelSummaries(skills.DefaultBudgetChars)
-		hasSkills = len(summaries) > 0
-	}
-	var caps config.Capabilities
-	if r.cfg != nil {
-		caps = r.cfg.Capabilities
-	}
-	toolDefs := r.fsm.ToolRegistry().Definitions(caps, hasHistory, hasSkills)
-
-	var streamEvents []llm.StreamEvent
-	err = r.opts.LLMClient.StreamChat(ctx, ep, apiKey, llm.ChatRequest{
-		Messages:  msgs,
-		Tools:     toolDefs,
-		SessionID: r.opts.SessionID,
-	}, func(ev llm.StreamEvent) {
-		streamEvents = append(streamEvents, ev)
-	})
+	ep, req := r.fsm.ChatRequest(r.opts.SystemContext, r.opts.SessionID, r.opts.HistoryStore != nil)
+	apiKey, err := ep.APIKey.Resolve(ctx)
 	if err != nil {
 		r.persistEffects(r.fsm.OnStreamError(err))
 		return nil, err
 	}
 
 	var effects []agent.Effect
-	for _, ev := range streamEvents {
+	err = r.opts.LLMClient.StreamChat(ctx, ep, apiKey, req, func(ev llm.StreamEvent) {
 		switch ev.Kind {
 		case llm.EventTextDelta:
 			r.fsm.OnTextDelta(ev.Text)
@@ -437,30 +383,13 @@ func (r *runner) runStream(ctx context.Context) ([]agent.Effect, error) {
 			}
 		case llm.EventDone:
 			effects = append(effects, r.fsm.OnStreamDone()...)
-		case llm.EventError:
-			r.persistEffects(r.fsm.OnStreamError(ev.Err))
-			return nil, ev.Err
 		}
-	}
-	if r.fsm.State == agent.StateStreaming {
-		effects = append(effects, r.fsm.OnStreamDone()...)
+	})
+	if err != nil {
+		r.persistEffects(r.fsm.OnStreamError(err))
+		return nil, err
 	}
 	return effects, nil
-}
-
-func (r *runner) resolveEndpoint(ctx context.Context, modelName string) (config.ResolvedEndpoint, string, error) {
-	if r.opts.ResolveEndpoint != nil {
-		return r.opts.ResolveEndpoint(ctx, modelName)
-	}
-	if r.cfg == nil {
-		return config.ResolvedEndpoint{}, "", errors.New("LLM endpoint resolver or config is required")
-	}
-	ep := r.cfg.ResolveModel(modelName)
-	key, err := ep.APIKey.Resolve(ctx)
-	if err != nil {
-		return config.ResolvedEndpoint{}, "", err
-	}
-	return ep, key, nil
 }
 
 func (r *runner) executeTool(ctx context.Context, tc agent.PendingToolCall) tools.Outcome {
@@ -567,49 +496,4 @@ func extractAssistantText(events []agent.ConversationEvent, viewStart int) strin
 
 func isHighDanger(sc agent.SuggestedCommand) bool {
 	return sc.IsDangerous() && strings.EqualFold(strings.TrimSpace(sc.Danger), "high")
-}
-
-func parseShellOutcome(outcome tools.Outcome) (stdout, stderr string) {
-	content := outcome.Content
-	if outcome.Interrupted != "" {
-		content = strings.TrimSuffix(content, "\n\n"+outcome.Interrupted)
-	}
-
-	var rest string
-	if strings.HasPrefix(content, "stdout:") {
-		rest = content
-	} else if idx := strings.Index(content, "\n\nstdout:"); idx != -1 {
-		rest = content[idx+2:]
-	} else {
-		if outcome.IsError {
-			return "", content
-		}
-		return content, ""
-	}
-
-	const emptyStderr = "\n\nstderr: (empty)"
-	if strings.HasSuffix(rest, emptyStderr) {
-		rest = strings.TrimSuffix(rest, emptyStderr)
-	} else if sIdx := strings.Index(rest, "\n\nstderr:\n"); sIdx != -1 {
-		stderr = rest[sIdx+len("\n\nstderr:\n"):]
-		rest = rest[:sIdx]
-	}
-
-	switch {
-	case rest == "stdout: (empty)":
-		stdout = ""
-	case strings.HasPrefix(rest, "stdout:\n"):
-		stdout = strings.TrimPrefix(rest, "stdout:\n")
-	default:
-		stdout = rest
-	}
-
-	if outcome.Interrupted != "" {
-		if stderr == "" {
-			stderr = outcome.Interrupted
-		} else {
-			stderr += "\n" + outcome.Interrupted
-		}
-	}
-	return stdout, stderr
 }

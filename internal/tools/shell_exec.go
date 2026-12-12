@@ -34,14 +34,10 @@ type ShellCall struct {
 
 // ExecuteShellStreaming runs a shell command in its own process group, streaming preview lines at 50ms intervals.
 func ExecuteShellStreaming(ctx context.Context, call ShellCall, onPreview func([]string)) Outcome {
-	timeoutSecs := call.TimeoutSecs
-	if timeoutSecs <= 0 {
-		timeoutSecs = defaultShellTimeoutSecs
+	if err := ctx.Err(); err != nil {
+		return Outcome{Content: err.Error(), IsError: true}
 	}
-	if timeoutSecs > maxShellTimeoutSecs {
-		timeoutSecs = maxShellTimeoutSecs
-	}
-
+	timeoutSecs := call.TimeoutSeconds()
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
 	defer cancel()
 
@@ -54,102 +50,46 @@ func ExecuteShellStreaming(ctx context.Context, call ShellCall, onPreview func([
 	cmd.Stdin = nil
 	setProcessGroup(cmd)
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return Outcome{Content: fmt.Sprintf("Failed to pipe stdout: %v", err), IsError: true}
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return Outcome{Content: fmt.Sprintf("Failed to pipe stderr: %v", err), IsError: true}
-	}
-
+	// os/exec drains both writers before Wait returns. Only the live preview
+	// is shared between the two streams.
+	var stdout, stderr tailBuffer
+	var preview lineScreen
+	cmd.Stdout = io.MultiWriter(&stdout, &preview)
+	cmd.Stderr = io.MultiWriter(&stderr, &preview)
 	if err := cmd.Start(); err != nil {
 		return Outcome{Content: fmt.Sprintf("Failed to spawn command: %v", err), IsError: true}
 	}
 
-	var (
-		previewMu sync.Mutex
-		preview   = &lineScreen{}
-		stdoutBuf tailBuffer
-		stderrBuf tailBuffer
-		wg        sync.WaitGroup
-	)
-
-	readStream := func(r io.Reader, tb *tailBuffer) {
-		defer wg.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, readErr := r.Read(buf)
-			if n > 0 {
-				chunk := buf[:n]
-				tb.Write(chunk)
-				previewMu.Lock()
-				preview.Write(chunk)
-				previewMu.Unlock()
-			}
-			if readErr != nil {
-				return
-			}
-		}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var tick <-chan time.Time
+	if onPreview != nil {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		tick = ticker.C
 	}
 
-	wg.Add(2)
-	go readStream(stdoutPipe, &stdoutBuf)
-	go readStream(stderrPipe, &stderrBuf)
-
-	doneCh := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(doneCh)
-	}()
-
-	var (
-		interrupted   bool
-		interruptNote string
-	)
-	watchDone := make(chan struct{})
-	watchExited := make(chan struct{})
-	go func() {
-		defer close(watchExited)
-		select {
-		case <-runCtx.Done():
-			interrupted = true
-			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-				interruptNote = fmt.Sprintf("[Timed out after %ds]", timeoutSecs)
-			} else {
-				interruptNote = "[Interrupted by user]"
-			}
-			killProcessGroup(cmd.Process)
-		case <-watchDone:
-		}
-	}()
-
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
+	var waitErr error
+	var interruptNote string
 loop:
 	for {
 		select {
-		case <-doneCh:
+		case waitErr = <-done:
 			break loop
-		case <-ticker.C:
-			if onPreview != nil {
-				previewMu.Lock()
-				lines := preview.Tail(maxPreviewLines)
-				previewMu.Unlock()
-				onPreview(lines)
+		case <-runCtx.Done():
+			interruptNote = "[Interrupted by user]"
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				interruptNote = fmt.Sprintf("[Timed out after %ds]", timeoutSecs)
 			}
+			killProcessGroup(cmd.Process)
+			waitErr = <-done
+			break loop
+		case <-tick:
+			onPreview(preview.Tail(maxPreviewLines))
 		}
 	}
-
-	waitErr := cmd.Wait()
-	close(watchDone)
-	<-watchExited
 	duration := time.Since(start)
-
-	previewMu.Lock()
 	finalLines := preview.Tail(maxPreviewLines)
-	previewMu.Unlock()
 	if onPreview != nil {
 		onPreview(finalLines)
 	}
@@ -160,39 +100,57 @@ loop:
 		exitCode = &code
 	}
 
-	stdoutText := cleanOutput(stdoutBuf.Bytes())
-	stderrText := cleanOutput(stderrBuf.Bytes())
-
-	if waitErr != nil && exitCode == nil && !interrupted {
+	if waitErr != nil && exitCode == nil && interruptNote == "" {
 		return Outcome{Content: fmt.Sprintf("Failed to wait for command: %v", waitErr), IsError: true}
 	}
 
+	return ShellOutcome(string(stdout.buf), string(stderr.buf), exitCode, duration, interruptNote, finalLines)
+}
+
+// TimeoutSeconds applies the default and upper bound for all targets.
+func (call ShellCall) TimeoutSeconds() int {
+	if call.TimeoutSecs <= 0 {
+		return defaultShellTimeoutSecs
+	}
+	return min(call.TimeoutSecs, maxShellTimeoutSecs)
+}
+
+// ShellOutcome keeps the two output streams separate from their display labels.
+// Remote targets provide the finished streams instead of live preview lines.
+func ShellOutcome(stdout, stderr string, exitCode *int, duration time.Duration, interrupted string, preview []string) Outcome {
+	stdout, stderr = CleanOutput(stdout), CleanOutput(stderr)
+	if preview == nil {
+		var screen lineScreen
+		for _, text := range []string{stdout, stderr} {
+			if text != "" {
+				_, _ = screen.Write([]byte(text + "\n"))
+			}
+		}
+		preview = screen.Tail(maxPreviewLines)
+	}
 	var parts []string
 	if exitCode != nil {
 		parts = append(parts, fmt.Sprintf("Exit code: %d", *exitCode))
 	}
 	parts = append(parts, fmt.Sprintf("Duration: %dms", duration.Milliseconds()))
-	if stdoutText == "" {
-		parts = append(parts, "stdout: (empty)")
-	} else {
-		parts = append(parts, "stdout:\n"+stdoutText)
+	section := func(name, text string) string {
+		if text == "" {
+			return name + ": (empty)"
+		}
+		return name + ":\n" + text
 	}
-	if stderrText == "" {
-		parts = append(parts, "stderr: (empty)")
-	} else {
-		parts = append(parts, "stderr:\n"+stderrText)
+	parts = append(parts, section("stdout", stdout), section("stderr", stderr))
+	if interrupted != "" {
+		parts = append(parts, interrupted)
 	}
-	if interrupted && interruptNote != "" {
-		parts = append(parts, interruptNote)
-	}
-
-	isErr := interrupted || (exitCode != nil && *exitCode != 0)
 	return Outcome{
 		Content:      strings.Join(parts, "\n\n"),
-		IsError:      isErr,
-		ShellPreview: finalLines,
+		Stdout:       stdout,
+		Stderr:       stderr,
+		ShellPreview: preview,
 		ExitCode:     exitCode,
-		Interrupted:  interruptNote,
+		Interrupted:  interrupted,
+		IsError:      interrupted != "" || (exitCode != nil && *exitCode != 0),
 	}
 }
 
@@ -213,28 +171,21 @@ func shellCmdArgs(shell, command string) (string, []string) {
 
 // tailBuffer keeps up to 2 * maxStructuredOutputSize bytes from the end.
 type tailBuffer struct {
-	mu  sync.Mutex
 	buf []byte
 }
 
-func (t *tailBuffer) Write(p []byte) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.buf = append(t.buf, p...)
 	limit := 2 * maxStructuredOutputSize
 	if len(t.buf) > 2*limit {
 		t.buf = append([]byte(nil), t.buf[len(t.buf)-limit:]...)
 	}
+	return len(p), nil
 }
 
-func (t *tailBuffer) Bytes() []byte {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return append([]byte(nil), t.buf...)
-}
-
-func cleanOutput(raw []byte) string {
-	stripped := ansiEscRe.ReplaceAllString(string(raw), "")
+// CleanOutput normalizes terminal output and keeps only the bounded tail.
+func CleanOutput(raw string) string {
+	stripped := ansiEscRe.ReplaceAllString(raw, "")
 	stripped = strings.ReplaceAll(stripped, "\r\n", "\n")
 	if len(stripped) > maxStructuredOutputSize {
 		stripped = stripped[len(stripped)-maxStructuredOutputSize:]
@@ -244,11 +195,14 @@ func cleanOutput(raw []byte) string {
 
 // lineScreen maintains a \r-aware line buffer for live command output preview.
 type lineScreen struct {
+	mu      sync.Mutex
 	lines   []string
 	current bytes.Buffer
 }
 
-func (s *lineScreen) Write(p []byte) {
+func (s *lineScreen) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	clean := ansiEscRe.ReplaceAll(p, nil)
 	for _, b := range clean {
 		switch b {
@@ -264,9 +218,12 @@ func (s *lineScreen) Write(p []byte) {
 			s.current.WriteByte(b)
 		}
 	}
+	return len(p), nil
 }
 
 func (s *lineScreen) Tail(n int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := append([]string(nil), s.lines...)
 	if s.current.Len() > 0 {
 		out = append(out, strings.TrimRight(s.current.String(), " \t"))

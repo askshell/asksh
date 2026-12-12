@@ -27,23 +27,15 @@ import (
 	"github.com/rselbach/asksh/internal/tools"
 )
 
-// ExitKind describes how the user exited the TUI.
-type ExitKind int
-
-const (
-	ExitCancel ExitKind = iota
-	ExitExecute
-	ExitInsert
-)
-
 // Result is returned by Run with the chosen shell command (if any).
 type Result struct {
-	Kind    ExitKind
+	Kind    agent.ExitAction
 	Command string
 }
 
 // Deps bundles external dependencies used by the TUI driver.
 type Deps struct {
+	Hook            bool
 	ConfigPath      string
 	SessionID       string
 	ResumeNotice    string
@@ -60,9 +52,9 @@ type Deps struct {
 	UserShell       string
 	Target          target.Target
 	DryRunFn        func(ctx context.Context, command, workDir, userShell string) (sandbox.DryRunResult, error)
-	ResolvedAuthor  func(ctx context.Context, model string) (config.ResolvedEndpoint, string, error)
-	UpdateNotice    *UpdateNotice
-	CheckUpdate     func(ctx context.Context) *UpdateNotice
+
+	UpdateNotice *UpdateNotice
+	CheckUpdate  func(ctx context.Context) *UpdateNotice
 }
 
 type slashCommand struct {
@@ -114,30 +106,30 @@ type updateCheckMsg struct {
 }
 
 type sandboxDryRunMsg struct {
-	command string
-	res     sandbox.DryRunResult
-	err     error
+	res sandbox.DryRunResult
+	err error
 }
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // Model is the Bubble Tea v2 model driving the inline TUI.
 type Model struct {
-	fsm          *agent.FSM
-	deps         Deps
-	ed           editor
-	width        int
-	permCursor   int
-	modelCursor  int
-	spinnerIdx   int
-	exiting      bool
-	result       Result
-	pushedEvents int
+	fsm         *agent.FSM
+	deps        Deps
+	ed          editor
+	width       int
+	permCursor  int
+	modelCursor int
+	spinnerIdx  int
+	exiting     bool
+	result      Result
+
 	updateNotice *UpdateNotice
 
 	slashCmds    []slashCommand
 	slashMatches []slashCommand
 
+	dryRunCancel context.CancelFunc
 	streamGen    int
 	streamCancel context.CancelFunc
 	streamCh     chan streamPacket
@@ -173,10 +165,6 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 			Snapshots: deps.SnapshotStore,
 		}
 	}
-	if fsm.TargetURI != "" && fsm.TargetURI != string(target.KindLocal) {
-		deps.SystemContext.Target = fsm.TargetURI
-	}
-
 	cmds := []slashCommand{
 		{name: "help", description: "Show commands and keybindings"},
 		{name: "new", description: "Archive the current session and start fresh"},
@@ -203,11 +191,11 @@ func NewModel(fsm *agent.FSM, deps Deps) *Model {
 	}
 
 	m := &Model{
-		fsm:          fsm,
-		deps:         deps,
-		ed:           newEditor(),
-		width:        80,
-		pushedEvents: min(fsm.ViewStart, len(fsm.Events)),
+		fsm:   fsm,
+		deps:  deps,
+		ed:    newEditor(),
+		width: 80,
+
 		updateNotice: deps.UpdateNotice,
 		slashCmds:    cmds,
 		toolCancels:  make(map[string]context.CancelFunc),
@@ -257,7 +245,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case sandboxDryRunMsg:
-		m.appendOutOfBand(formatDryRunReport(msg.command, msg.res, msg.err))
+		m.dryRunCancel = nil
+		m.appendOutOfBand(formatDryRunReport(msg.res, msg.err))
 		return m, nil
 
 	case dangerTimeoutMsg:
@@ -338,12 +327,18 @@ func (m *Model) inputActive() bool {
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	keyStr := msg.String()
+	if m.dryRunCancel != nil {
+		if keyStr == "esc" || keyStr == "ctrl+c" {
+			m.dryRunCancel()
+		}
+		return m, nil
+	}
 
 	if keyStr == "ctrl+c" {
 		if m.fsm.State == agent.StateRunningTools || m.fsm.State == agent.StateStreaming {
 			return m, tea.Batch(m.applyEffects(m.fsm.Cancel())...)
 		}
-		m.result = Result{Kind: ExitCancel}
+		m.result = Result{Kind: agent.ExitCancel}
 		m.exiting = true
 		return m, tea.Quit
 	}
@@ -421,7 +416,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case agent.StateError:
 		switch keyStr {
-		case "enter", "r":
+		case "enter":
 			if m.ed.IsEmpty() {
 				return m, tea.Batch(m.applyEffects(m.fsm.Retry())...)
 			}
@@ -446,13 +441,19 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.updateSlashMatches()
 			return m, nil
 		}
-		if m.ed.IsEmpty() {
+		if m.ed.IsEmpty() && m.deps.Hook && m.deps.Target.IsLocal() {
 			return m, tea.Batch(m.applyEffects(m.fsm.InsertSuggested())...)
 		}
 		return m, nil
 
 	case "enter":
 		if m.ed.IsEmpty() {
+			if !m.deps.Hook {
+				return m, tea.Batch(m.applyEffects(m.fsm.InsertSuggested())...)
+			}
+			if !m.deps.Target.IsLocal() {
+				return m, nil
+			}
 			return m, tea.Batch(m.applyEffects(m.fsm.ExecuteSuggested())...)
 		}
 		prompt := strings.TrimSpace(m.ed.Value())
@@ -469,15 +470,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.applyEffects(m.fsm.SubmitPrompt(prompt))...)
 		return m, tea.Batch(cmds...)
 
-	case "s":
-		if m.ed.IsEmpty() && (m.fsm.State == agent.StateIdle || m.fsm.State == agent.StateConfirmDanger) {
+	case "alt+s":
+		if m.ed.IsEmpty() && m.deps.Target.IsLocal() && m.fsm.State != agent.StateError {
 			if sc, ok := m.fsm.LatestSuggestedCommand(); ok && sc.IsDangerous() {
-				if m.fsm.State == agent.StateConfirmDanger {
-					m.fsm.State = agent.StateIdle
-				}
+				m.fsm.State = agent.StateIdle
 				return m, m.runSandboxDryRunCmd(sc.Command)
 			}
 		}
+		return m, nil
 	}
 
 	if m.fsm.State == agent.StateConfirmDanger {
@@ -489,12 +489,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) flushCompletedToScrollback() tea.Cmd {
-	if m.pushedEvents >= len(m.fsm.Events) {
+	if m.fsm.ViewStart >= len(m.fsm.Events) {
 		return nil
 	}
-	slice := m.fsm.Events[m.pushedEvents:]
-	rendered := renderTurns(slice, "", nil, m.width, spinnerFrames[0], "", false)
-	m.pushedEvents = len(m.fsm.Events)
+	slice := m.fsm.Events[m.fsm.ViewStart:]
+	rendered := renderTurns(slice, "", nil, m.width, spinnerFrames[0], "")
+	m.fsm.ViewStart = len(m.fsm.Events)
+	m.deps.ResumeNotice = ""
 	if strings.TrimSpace(rendered) == "" {
 		return nil
 	}
@@ -533,7 +534,7 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 			}
 
 		case agent.EffectArchiveSession:
-			m.pushedEvents = 0
+			m.deps.ResumeNotice = ""
 			m.sessionUsage = session.UsageSummary{}
 			if m.deps.SessionStore != nil && m.deps.SessionID != "" {
 				oldID := m.deps.SessionID
@@ -601,11 +602,6 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 			if tgt != nil {
 				m.deps.Target = tgt
 			}
-			if eff.TargetURI != "" && eff.TargetURI != string(target.KindLocal) {
-				m.deps.SystemContext.Target = eff.TargetURI
-			} else {
-				m.deps.SystemContext.Target = ""
-			}
 
 		case agent.EffectSavePermission:
 			if eff.PermFile != "" {
@@ -652,14 +648,7 @@ func (m *Model) applyEffects(effects []agent.Effect) []tea.Cmd {
 
 		case agent.EffectExit:
 			m.exiting = true
-			switch eff.ExitAction {
-			case agent.ExitExecute:
-				m.result = Result{Kind: ExitExecute, Command: eff.ExitCmd}
-			case agent.ExitInsert:
-				m.result = Result{Kind: ExitInsert, Command: eff.ExitCmd}
-			default:
-				m.result = Result{Kind: ExitCancel}
-			}
+			m.result = Result{Kind: eff.ExitAction, Command: eff.ExitCmd}
 			cmds = append(cmds, tea.Quit)
 		}
 	}
@@ -884,7 +873,7 @@ func (m *Model) handleResumeSessionEffect(targetID string) {
 	m.switchSnapshotSession(oldID, targetID)
 	m.fsm.Events = loaded
 	m.fsm.ViewStart = 0
-	m.pushedEvents = 0
+	m.deps.ResumeNotice = ""
 	m.fsm.StreamingText = ""
 	m.fsm.LastError = ""
 	m.fsm.Queue = nil
@@ -1218,43 +1207,21 @@ func (m *Model) startStreamCmd() tea.Cmd {
 	ch := make(chan streamPacket, 32)
 	m.streamCh = ch
 
-	// Build messages and tool definitions synchronously on model goroutine.
-	sysPrompt := llm.BuildSystemPrompt(m.deps.SystemContext)
-	msgs := make([]llm.Message, 0, 1+len(m.fsm.Events))
-	msgs = append(msgs, llm.Message{Role: "system", Content: sysPrompt})
-	msgs = append(msgs, agent.EventsToLLMMessages(m.fsm.Events, agent.DefaultContextMaxChars)...)
-
-	hasHistory := m.deps.HistoryStore != nil
-	hasSkills := false
-	if m.fsm.Skills != nil {
-		summaries, _ := m.fsm.Skills.ModelSummaries(skills.DefaultBudgetChars)
-		hasSkills = len(summaries) > 0
-	}
-	var caps config.Capabilities
-	if m.fsm.Config != nil {
-		caps = m.fsm.Config.Capabilities
-	}
-	toolDefs := m.fsm.ToolRegistry().Definitions(caps, hasHistory, hasSkills)
-	activeModel := m.fsm.EffectiveModel(strings.TrimSpace(m.deps.SystemContext.CurrentBuffer) != "")
-	sessID := m.deps.SessionID
+	ep, req := m.fsm.ChatRequest(m.deps.SystemContext, m.deps.SessionID, m.deps.HistoryStore != nil)
 
 	go func() {
 		defer close(ch)
-		if m.deps.LLMClient == nil || m.deps.ResolvedAuthor == nil {
+		if m.deps.LLMClient == nil {
 			ch <- streamPacket{ev: llm.StreamEvent{Kind: llm.EventError, Err: fmt.Errorf("LLM client not configured")}}
 			return
 		}
-		ep, apiKey, err := m.deps.ResolvedAuthor(ctx, activeModel)
+		apiKey, err := ep.APIKey.Resolve(ctx)
 		if err != nil {
 			ch <- streamPacket{ev: llm.StreamEvent{Kind: llm.EventError, Err: err}}
 			return
 		}
 		prov, _ := llm.ParseProvider(ep.Provider)
-		err = m.deps.LLMClient.StreamChat(ctx, ep, apiKey, llm.ChatRequest{
-			Messages:  msgs,
-			Tools:     toolDefs,
-			SessionID: sessID,
-		}, func(ev llm.StreamEvent) {
+		err = m.deps.LLMClient.StreamChat(ctx, ep, apiKey, req, func(ev llm.StreamEvent) {
 			select {
 			case ch <- streamPacket{ev: ev, model: ep.Model, provider: string(prov)}:
 			case <-ctx.Done():
@@ -1391,13 +1358,12 @@ func (m *Model) runSandboxDryRunCmd(command string) tea.Cmd {
 	if dryRunFn == nil {
 		dryRunFn = sandbox.RunDryRun
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.dryRunCancel = cancel
 	return func() tea.Msg {
-		res, err := dryRunFn(context.Background(), command, workDir, userShell)
-		return sandboxDryRunMsg{
-			command: command,
-			res:     res,
-			err:     err,
-		}
+		defer cancel()
+		res, err := dryRunFn(ctx, command, workDir, userShell)
+		return sandboxDryRunMsg{res: res, err: err}
 	}
 }
 
@@ -1405,20 +1371,14 @@ func (m *Model) runSandboxDryRunCmd(command string) tea.Cmd {
 func (m *Model) View() tea.View {
 	var sections []string
 
-	showResume := m.deps.ResumeNotice != "" && m.pushedEvents == m.fsm.ViewStart
+	showResume := m.deps.ResumeNotice != ""
+	unpushed := m.fsm.Events[min(m.fsm.ViewStart, len(m.fsm.Events)):]
 
-	unpushed := m.fsm.Events
-	if m.pushedEvents < len(m.fsm.Events) {
-		unpushed = m.fsm.Events[m.pushedEvents:]
-	} else {
-		unpushed = nil
-	}
-
-	showSpinner := !m.exiting && (m.fsm.State == agent.StateStreaming || m.fsm.State == agent.StateRunningTools)
 	statusLabel := ""
-	if m.fsm.State == agent.StateStreaming {
+	switch m.fsm.State {
+	case agent.StateStreaming:
 		statusLabel = "Thinking..."
-	} else if m.fsm.State == agent.StateRunningTools {
+	case agent.StateRunningTools:
 		statusLabel = "Running tool..."
 	}
 
@@ -1429,7 +1389,6 @@ func (m *Model) View() tea.View {
 		m.width,
 		spinnerFrames[m.spinnerIdx],
 		statusLabel,
-		showSpinner,
 	)
 
 	if m.exiting {
@@ -1487,7 +1446,7 @@ func (m *Model) View() tea.View {
 func (m *Model) renderInputBox() string {
 	boxWidth := max(24, m.width-2)
 	innerWidth := max(16, boxWidth-4)
-	body := m.ed.Render(innerWidth, m.inputActive())
+	body := m.ed.Render(innerWidth, m.inputActive() && m.dryRunCancel == nil)
 	box := boxBorderStyle.Width(boxWidth).Render(body)
 
 	header := dimStyle.Render("  asksh")
@@ -1497,7 +1456,7 @@ func (m *Model) renderInputBox() string {
 	if m.fsm.TargetURI != "" && m.fsm.TargetURI != string(target.KindLocal) {
 		header += dimStyle.Render(" [" + m.fsm.TargetURI + "]")
 	}
-	footer := dimStyle.Render("  " + m.footerText())
+	footer := dimStyle.Render("  " + strings.ReplaceAll(m.footerText(), "\n", "\n  "))
 
 	out := header + "\n" + box + "\n" + footer
 	if len(m.slashMatches) > 0 {
@@ -1515,22 +1474,47 @@ func (m *Model) renderInputBox() string {
 }
 
 func (m *Model) footerText() string {
+	if m.dryRunCancel != nil {
+		return "Dry run…  [Esc] Cancel"
+	}
 	switch m.fsm.State {
 	case agent.StateConfirmDanger:
-		return "[Enter] Confirm dangerous command  [s] Dry-run  [Esc] Cancel"
+		return "[Enter] Confirm  [Esc] Cancel" + m.dryRunHint()
 	case agent.StateStreaming, agent.StateRunningTools:
 		return "[Esc] Cancel"
 	case agent.StateError:
-		return "[Enter]/[r] Retry  [Esc] Exit"
-	default:
-		if sc, ok := m.fsm.LatestSuggestedCommand(); ok && m.ed.IsEmpty() {
-			if sc.IsDangerous() {
-				return "[Enter] Execute suggested command  [Tab] Insert command  [s] Dry-run"
-			}
-			return "[Enter] Execute suggested command  [Tab] Insert command"
+		if m.ed.IsEmpty() {
+			return "[Enter] Retry  [Esc] Exit"
 		}
-		return "[Enter] Send  [Shift+Enter] New line  [Esc] Exit"
 	}
+	if sc, ok := m.fsm.LatestSuggestedCommand(); ok && m.ed.IsEmpty() {
+		if m.deps.Hook && !m.deps.Target.IsLocal() {
+			return "Remote suggestion  [Esc] Exit"
+		}
+		hint := "[Enter] Print  [Esc] Exit"
+		if m.deps.Hook {
+			if sc.IsDangerous() {
+				hint = "[Enter] Review  [Tab] Edit"
+			} else {
+				return "[Enter] Run  [Tab] Edit  [Esc] Exit"
+			}
+		}
+		if sc.IsDangerous() && m.deps.Target.IsLocal() {
+			hint += m.dryRunHint()
+		}
+		return hint
+	}
+	if m.width < 50 {
+		return "[Enter] Send  [Esc] Exit"
+	}
+	return "[Enter] Send  [Shift+Enter] New line  [Esc] Exit"
+}
+
+func (m *Model) dryRunHint() string {
+	if m.width < 49 {
+		return "\n[Alt+S] Dry-run"
+	}
+	return "  [Alt+S] Dry-run"
 }
 
 // Run starts Bubble Tea in inline mode and returns the final Result.
@@ -1539,10 +1523,10 @@ func Run(fsm *agent.FSM, deps Deps) (Result, error) {
 	p := tea.NewProgram(model)
 	finalModel, err := p.Run()
 	if err != nil {
-		return Result{Kind: ExitCancel}, err
+		return Result{Kind: agent.ExitCancel}, err
 	}
 	if m, ok := finalModel.(*Model); ok {
 		return m.Result(), nil
 	}
-	return Result{Kind: ExitCancel}, nil
+	return Result{Kind: agent.ExitCancel}, nil
 }

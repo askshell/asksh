@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -569,6 +568,3 @@ func unescapeFishCmd(s string) string {
 	}
 	return b.String()
 }
-
-// Keep slices import used only if needed by callers or future sorting helpers.
-var _ = slices.Clone[[]Entry]

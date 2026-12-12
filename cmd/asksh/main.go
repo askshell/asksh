@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,7 +21,6 @@ import (
 	"github.com/rselbach/asksh/internal/agent"
 	"github.com/rselbach/asksh/internal/config"
 	"github.com/rselbach/asksh/internal/copilotauth"
-	"github.com/rselbach/asksh/internal/daemon"
 	"github.com/rselbach/asksh/internal/headless"
 	"github.com/rselbach/asksh/internal/history"
 	"github.com/rselbach/asksh/internal/llm"
@@ -29,6 +29,7 @@ import (
 	"github.com/rselbach/asksh/internal/paths"
 	"github.com/rselbach/asksh/internal/permissions"
 	"github.com/rselbach/asksh/internal/runbook"
+	"github.com/rselbach/asksh/internal/sandbox"
 	"github.com/rselbach/asksh/internal/session"
 	"github.com/rselbach/asksh/internal/setup"
 	"github.com/rselbach/asksh/internal/shellinit"
@@ -40,7 +41,7 @@ import (
 	"github.com/rselbach/asksh/internal/updater"
 )
 
-var version = "1.2.0"
+var version = "2.0.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -100,62 +101,42 @@ func run(args []string) error {
 			return runStats(args[1:], os.Stdout)
 		case "dry-run":
 			return runDryRun(args[1:], os.Stdout)
-		case "daemon":
-			return runDaemon(args[1:], os.Stdout)
-		case "bg":
-			return runBG(args[1:], os.Stdout)
-		case "watch":
-			return runWatch(args[1:], os.Stdout)
-		case "jobs":
-			return runJobs(args[1:], os.Stdout)
-		case "prompt":
-			return runPrompt(args[1:], os.Stdout)
+		case "daemon", "bg", "watch", "jobs", "prompt":
+			// Keep old scripts and shell prompts from sending their arguments to a model.
+			return fmt.Errorf("%s has been removed", args[0])
 		}
 	}
 	return runInline(args)
 }
 
 func printUsage() {
-	fmt.Println(`asksh - standalone shell command assistant
+	fmt.Println(`asksh [flags] [prompt...]
 
-Usage:
-  asksh [flags] [prompt...]                   Launch inline or headless pipe assistant
-  asksh inline [flags] [prompt...]            Launch inline or headless pipe assistant
-  asksh fix [--last] [flags...]               Diagnose and fix the last failed shell command
-  asksh dry-run [--dir path] <command...>     Run a command in an ephemeral dry-run sandbox
-  asksh daemon <start|stop|status|serve>      Manage the askshd background daemon
-  asksh bg [--target uri] <prompt...>         Queue a background task on askshd
-  asksh watch --cmd <cmd> [--interval 5s]     Watch a command and diagnose failures via askshd
-  asksh jobs [list|logs <id>|cancel <id>]     Inspect or cancel askshd jobs
-  asksh prompt                                Print compact askshd status badge for shell prompts
-  asksh record [flags]                        Record a shell command execution event
-  asksh undo [--session id] [--file path]     Restore snapshotted files from a session
-  asksh diff [--session id]                   Show diffs for snapshotted files in a session
-  asksh sessions [--all] [--limit N]          List recorded sessions
-  asksh search <query> [--limit N]            Search session history
-  asksh export <session-id> [--format md|sh]  Export a session as Markdown or shell script
-  asksh run <name> [key=val...] [--yolo]      Execute a saved markdown runbook
-  asksh runbooks                              List available runbooks
-  asksh memory [list|set <k> <v>|rm <k>]      Inspect or update procedural memory
-  asksh stats [--session id]                  Show token usage and estimated cost
-  asksh setup [--config path]                 Run interactive configuration wizard
-  asksh auth copilot [--enterprise host]      Authenticate with GitHub Copilot via OAuth
-  asksh init <zsh|bash|fish>                  Print shell keybinding integration
-  asksh update                                Update asksh to the latest release
-  asksh version                               Print version
+  asksh "list all Go files recursively"
+  git diff --stat | asksh -p "summarize what changed"
 
-Flags:
-  --base-url string   OpenAI-compatible base URL (overrides config / ASKSH_BASE_URL)
-  --api-key string    API key (overrides config / ASKSH_API_KEY)
-  --model string      Model ID or alias (overrides config / ASKSH_MODEL)
-  --config string     Path to config.toml
-  --target string     Execution target URI (local, ssh://, docker://, k8s://)
-  --buffer string     Current shell line buffer for mid-buffer assist
-  --yolo              Auto-approve all tool calls without asking
-  -p, --pipe          Run non-interactively in pipe mode
-  -x, --exec          Execute suggested command non-interactively (refuses high danger without --yolo)
-  --json              Emit structured JSON output in pipe mode
-  -v, --verbose       Write debug logs to asksh.log`)
+Run asksh setup, then load asksh init <zsh|bash|fish> in your shell.
+Press ? to ask, Tab to edit a suggestion, Enter to run it, Esc to exit.
+
+  -p, --pipe       Print the answer without opening the terminal UI
+  -x, --exec       Run the suggested command (refuses high risk by default)
+      --json       Print a structured result
+      --target     Use local, ssh://, docker:// or k8s://
+      --model      Choose a model ID or alias
+      --config     Read a specific config.toml
+      --base-url   Override the provider URL
+      --api-key    Override the provider key
+      --buffer     Pass a partial command
+      --yolo       Skip tool approvals and allow high-risk execution
+  -v, --verbose    Write debug logs to asksh.log
+
+Commands
+  Shell       inline, fix, dry-run, diff, undo, record
+  History     sessions, search, export, memory, stats
+  Runbooks    runbooks, run
+  Setup       setup, auth copilot, init, update, version
+
+https://docs.asksh.ai`)
 }
 
 func runSetup(args []string) error {
@@ -180,8 +161,7 @@ func runSetup(args []string) error {
 		return nil
 	}
 
-	writeSetupSuccess(os.Stdout, res.ConfigPath, detectShell(), os.Getenv("ASKSH_FROM_INSTALLER") == "")
-	return nil
+	return writeSetupSuccess(os.Stdout, res.ConfigPath, detectShell(), os.Getenv("ASKSH_FROM_INSTALLER") == "")
 }
 
 func runAuth(args []string, w io.Writer) error {
@@ -301,13 +281,14 @@ func newLLMClient() *llm.Client {
 	return llm.NewClient().WithCopilotAuth(copilotauth.NewDefaultStore())
 }
 
-func writeSetupSuccess(w io.Writer, configPath, userShell string, showShellHint bool) {
-	fmt.Fprintf(w, "✓ Saved %s\n", paths.DisplayFromHome(configPath))
-	if !showShellHint {
-		return
+func writeSetupSuccess(w io.Writer, configPath, userShell string, showShellHint bool) error {
+	_, err := fmt.Fprintf(w, "✓ Saved %s\n", paths.DisplayFromHome(configPath))
+	if err != nil || !showShellHint {
+		return err
 	}
 	rcFile, snippet := setup.ShellHookHint(userShell)
-	fmt.Fprintf(w, "\nTo bind `?` at an empty prompt in %s, add this to %s:\n  %s\n", userShell, rcFile, snippet)
+	_, err = fmt.Fprintf(w, "\nTo bind `?` at an empty prompt in %s, add this to %s:\n  %s\n", userShell, rcFile, snippet)
+	return err
 }
 
 func runUpdate(args []string) error {
@@ -859,6 +840,64 @@ func runStats(args []string, w io.Writer) error {
 	return nil
 }
 
+func runDryRun(args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("dry-run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		dir     string
+		jsonOut bool
+	)
+	fs.StringVar(&dir, "dir", "", "")
+	fs.BoolVar(&jsonOut, "json", false, "")
+
+	if err := fs.Parse(args); err != nil {
+		return errors.New("usage: asksh dry-run [--dir path] [--json] <command...>")
+	}
+	command := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if command == "" {
+		return errors.New("usage: asksh dry-run [--dir path] [--json] <command...>")
+	}
+	if strings.TrimSpace(dir) == "" {
+		dir, _ = os.Getwd()
+	}
+
+	res, err := sandbox.RunDryRun(context.Background(), command, dir, detectShell())
+	if err != nil {
+		return err
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+
+	writeDryRunSummary(w, res)
+	return nil
+}
+
+func writeDryRunSummary(w io.Writer, res sandbox.DryRunResult) {
+	_, _ = fmt.Fprintf(w, "Command:        %s\n", res.Command)
+	_, _ = fmt.Fprintf(w, "Sandbox:        %s\n", res.SandboxKind)
+	_, _ = fmt.Fprintf(w, "Exit code:      %d\n", res.ExitCode)
+	_, _ = fmt.Fprintf(w, "Duration:       %s\n", res.Duration.Round(time.Millisecond))
+	if res.Note != "" {
+		_, _ = fmt.Fprintf(w, "Note:           %s\n", res.Note)
+	}
+	if len(res.ModifiedFiles) == 0 {
+		_, _ = fmt.Fprintln(w, "Modified files: none")
+	} else {
+		_, _ = fmt.Fprintf(w, "Modified files: %s\n", strings.Join(res.ModifiedFiles, ", "))
+	}
+	if strings.TrimSpace(res.Stdout) != "" {
+		_, _ = fmt.Fprintf(w, "\nStdout:\n%s\n", strings.TrimRight(res.Stdout, "\r\n"))
+	}
+	if strings.TrimSpace(res.Stderr) != "" {
+		_, _ = fmt.Fprintf(w, "\nStderr:\n%s\n", strings.TrimRight(res.Stderr, "\r\n"))
+	}
+}
+
 func runRecord(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -889,51 +928,16 @@ func runRecord(args []string) error {
 
 	cwd, _ := os.Getwd()
 	vcsRoot := paths.VCSRoot(cwd)
-	amb := telemetry.Collect(cwd, vcsRoot)
-	now := time.Now()
-	tail := truncateStderrTail(stderrTail, 4096)
-	ctxJSON := amb.JSON()
-
-	sockPath := paths.DaemonSocketPath()
-	if _, statErr := os.Stat(sockPath); statErr == nil {
-		client := daemon.NewClient(sockPath)
-		sendCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		sendErr := client.SendTelemetry(sendCtx, daemon.TelemetryPayload{
-			Shell:       shellName,
-			CWD:         cwd,
-			VCSRoot:     vcsRoot,
-			Command:     command,
-			StderrTail:  tail,
-			ContextJSON: ctxJSON,
-			ExitCode:    exitCode,
-			DurationMS:  durationMS,
-			TS:          now,
-		})
-		cancel()
-		client.Close()
-		if sendErr == nil {
-			return nil
-		}
-	}
-
-	sessStore, err := session.Open(paths.SessionsDBPath())
-	if err != nil {
-		return fmt.Errorf("opening sessions database: %w", err)
-	}
-	defer func() {
-		_ = sessStore.Close()
-	}()
-
-	return sessStore.RecordShellEvent(session.ShellEvent{
-		TS:          now,
+	return session.RecordShellEvent(paths.SessionsDBPath(), session.ShellEvent{
+		TS:          time.Now(),
 		Shell:       shellName,
 		CWD:         cwd,
 		VCSRoot:     vcsRoot,
 		Command:     command,
 		ExitCode:    exitCode,
 		DurationMS:  durationMS,
-		StderrTail:  tail,
-		ContextJSON: ctxJSON,
+		StderrTail:  truncateStderrTail(stderrTail, 4096),
+		ContextJSON: telemetry.Collect(cwd, vcsRoot).JSON(),
 	})
 }
 
@@ -1126,7 +1130,6 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 
 	projectRoot := effectiveProjectRoot(cwd, vcsRoot)
 	skillReg := skills.Discover(projectRoot, paths.GlobalSkillsDir())
-	skillSummaries, skillOverflow := skillReg.ModelSummaries(skills.DefaultBudgetChars)
 
 	var projectMemFile string
 	if permissions.DetectProjectScope(vcsRoot, cwd) != permissions.ScopeHome {
@@ -1274,9 +1277,6 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		AmbientContext: amb.Format(),
 		Memory:         memPrompt,
 		CurrentBuffer:  buffer,
-		Target:         activeTarget.URI(),
-		Skills:         skillSummaries,
-		SkillsOverflow: skillOverflow,
 	}
 
 	initialPrompt := strings.TrimSpace(strings.Join(pos, " "))
@@ -1293,7 +1293,6 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 			UserShell:     userShell,
 			Target:        activeTarget,
 			Execute:       execMode,
-			JSONOutput:    jsonOut,
 			Yolo:          cfg.Yolo,
 			Config:        cfg,
 			Permissions:   permResolver,
@@ -1356,6 +1355,7 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 	}
 
 	deps := tui.Deps{
+		Hook:            hook,
 		ConfigPath:      configPath,
 		SessionID:       sessionID,
 		ResumeNotice:    resumeNotice,
@@ -1371,16 +1371,8 @@ func runInlineWithIO(args []string, stdin *os.File, stdout io.Writer) error {
 		SnapshotStore:   snapshotStore,
 		UserShell:       userShell,
 		Target:          activeTarget,
-		ResolvedAuthor: func(ctx context.Context, modelName string) (config.ResolvedEndpoint, string, error) {
-			resolved := cfg.ResolveModel(modelName)
-			key, err := resolved.APIKey.Resolve(ctx)
-			if err != nil {
-				return config.ResolvedEndpoint{}, "", err
-			}
-			return resolved, key, nil
-		},
-		UpdateNotice: updateNotice,
-		CheckUpdate:  checkUpdate,
+		UpdateNotice:    updateNotice,
+		CheckUpdate:     checkUpdate,
 	}
 
 	fmt.Println()
@@ -1403,9 +1395,9 @@ func buildBufferAssistPrompt(buffer string) string {
 func emitShellResult(res tui.Result, hook bool) {
 	if hook {
 		switch res.Kind {
-		case tui.ExitExecute:
+		case agent.ExitExecute:
 			fmt.Fprintln(os.Stderr, shellinit.DirectiveExecute+res.Command)
-		case tui.ExitInsert:
+		case agent.ExitInsert:
 			fmt.Fprintln(os.Stderr, shellinit.DirectiveInsert+res.Command)
 		default:
 			fmt.Fprintln(os.Stderr, shellinit.DirectiveCancel)
@@ -1413,7 +1405,7 @@ func emitShellResult(res tui.Result, hook bool) {
 		return
 	}
 
-	if res.Kind == tui.ExitExecute || res.Kind == tui.ExitInsert {
+	if res.Kind == agent.ExitExecute || res.Kind == agent.ExitInsert {
 		fmt.Println(res.Command)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/rselbach/asksh/internal/config"
@@ -101,7 +100,7 @@ func streamResponsesWithOptions(
 		_ = resp.Body.Close()
 	}()
 
-	return parseResponsesSSE(ctx, resp.Body, ep.Model, estimateCost, emit)
+	return req.parseResponsesSSE(ctx, resp.Body, ep.Model, estimateCost, emit)
 }
 
 func translateResponsesInput(messages []Message) (string, []map[string]any) {
@@ -209,9 +208,7 @@ type responsesUsage struct {
 
 type responsesSSEEvent struct {
 	Type        string               `json:"type"`
-	OutputIndex *int                 `json:"output_index"`
-	ItemID      string               `json:"item_id"`
-	CallID      string               `json:"call_id"`
+	OutputIndex int                  `json:"output_index"`
 	Delta       string               `json:"delta"`
 	Text        string               `json:"text"`
 	Arguments   string               `json:"arguments"`
@@ -236,293 +233,109 @@ type responsesSSEEvent struct {
 	Message string `json:"message"`
 }
 
-func parseResponsesSSE(ctx context.Context, r io.Reader, model string, estimateCost bool, emit func(StreamEvent)) error {
-	type respCall struct {
-		callID      string
-		name        string
-		initialArgs string
-		doneArgs    string
-		partialArgs strings.Builder
-	}
+func (req ChatRequest) parseResponsesSSE(ctx context.Context, r io.Reader, model string, estimateCost bool, emit func(StreamEvent)) error {
+	var result streamResult
+	textSeen := make(map[int]bool)
 
-	accum := make(map[int]*respCall)
-	itemIDToIdx := make(map[string]int)
-	callIDToIdx := make(map[string]int)
-	textEmitted := make(map[string]bool)
-	anyTextDelta := false
-	var usage Usage
-	var hasUsage bool
-
-	ensureCall := func(idx int) *respCall {
-		rc, ok := accum[idx]
-		if !ok {
-			rc = &respCall{}
-			accum[idx] = rc
-		}
-		return rc
-	}
-
-	resolveIndex := func(outputIdx *int, itemID, callID string) int {
-		if outputIdx != nil {
-			idx := *outputIdx
-			if itemID != "" {
-				itemIDToIdx[itemID] = idx
+	// The final output is authoritative. Some compatible endpoints send
+	// only usage at completion, so keep indexed items until then.
+	record := func(index int, item responsesOutputItem) {
+		switch item.Type {
+		case "function_call":
+			call := result.call(index)
+			call.ID = item.CallID
+			if call.ID == "" {
+				call.ID = item.ID
 			}
-			if callID != "" {
-				callIDToIdx[callID] = idx
-			}
-			return idx
-		}
-		if itemID != "" {
-			if idx, ok := itemIDToIdx[itemID]; ok {
-				if callID != "" {
-					callIDToIdx[callID] = idx
+			call.Function.Name = item.Name
+			call.fragments.Reset()
+			call.Function.Arguments = item.Arguments
+		case "message":
+			if !textSeen[index] {
+				for _, part := range item.Content {
+					if part.Text != "" {
+						emit(StreamEvent{Kind: EventTextDelta, Text: part.Text})
+						textSeen[index] = true
+					}
 				}
-				return idx
 			}
 		}
-		if callID != "" {
-			if idx, ok := callIDToIdx[callID]; ok {
-				if itemID != "" {
-					itemIDToIdx[itemID] = idx
-				}
-				return idx
-			}
-		}
-		idx := 0
-		for {
-			if _, used := accum[idx]; !used {
-				break
-			}
-			idx++
-		}
-		if itemID != "" {
-			itemIDToIdx[itemID] = idx
-		}
-		if callID != "" {
-			callIDToIdx[callID] = idx
-		}
-		return idx
-	}
-
-	emitFallbackText := func(itemID, text string) {
-		if text == "" {
-			return
-		}
-		if itemID != "" {
-			if textEmitted[itemID] {
-				return
-			}
-			textEmitted[itemID] = true
-		} else if anyTextDelta {
-			return
-		}
-		anyTextDelta = true
-		emit(StreamEvent{Kind: EventTextDelta, Text: text})
 	}
 
 	err := readSSEEvents(ctx, r, func(eventName, payload string) (bool, error) {
 		if payload == "[DONE]" {
 			return true, nil
 		}
-
 		var ev responsesSSEEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return false, nil
+			return false, fmt.Errorf("invalid responses event: %w", err)
 		}
-		kind := ev.Type
-		if kind == "" {
-			kind = eventName
+		if ev.Type == "" {
+			ev.Type = eventName
 		}
-
-		switch kind {
+		i := ev.OutputIndex
+		switch ev.Type {
 		case "response.output_text.delta":
 			if ev.Delta != "" {
-				anyTextDelta = true
-				if ev.ItemID != "" {
-					textEmitted[ev.ItemID] = true
-				}
+				textSeen[i] = true
 				emit(StreamEvent{Kind: EventTextDelta, Text: ev.Delta})
 			}
-
 		case "response.output_text.done":
-			emitFallbackText(ev.ItemID, ev.Text)
-
-		case "response.output_item.added":
-			if ev.Item == nil || ev.Item.Type != "function_call" {
-				return false, nil
+			if !textSeen[i] && ev.Text != "" {
+				textSeen[i] = true
+				emit(StreamEvent{Kind: EventTextDelta, Text: ev.Text})
 			}
-			idx := resolveIndex(ev.OutputIndex, ev.Item.ID, ev.Item.CallID)
-			rc := ensureCall(idx)
-			if ev.Item.CallID != "" {
-				rc.callID = ev.Item.CallID
-			} else if rc.callID == "" && ev.Item.ID != "" {
-				rc.callID = ev.Item.ID
+		case "response.output_item.added", "response.output_item.done":
+			if ev.Item != nil {
+				record(i, *ev.Item)
 			}
-			if ev.Item.Name != "" {
-				rc.name = ev.Item.Name
-			}
-			if ev.Item.Arguments != "" && rc.partialArgs.Len() == 0 {
-				rc.initialArgs = ev.Item.Arguments
-			}
-
 		case "response.function_call_arguments.delta", "function_call_arguments.delta":
-			idx := resolveIndex(ev.OutputIndex, ev.ItemID, ev.CallID)
-			rc := ensureCall(idx)
-			if ev.CallID != "" && rc.callID == "" {
-				rc.callID = ev.CallID
-			}
-			rc.partialArgs.WriteString(ev.Delta)
-
+			result.call(i).fragments.WriteString(ev.Delta)
 		case "response.function_call_arguments.done", "function_call_arguments.done":
-			idx := resolveIndex(ev.OutputIndex, ev.ItemID, ev.CallID)
-			rc := ensureCall(idx)
-			if ev.CallID != "" && rc.callID == "" {
-				rc.callID = ev.CallID
+			call := result.call(i)
+			call.fragments.Reset()
+			call.Function.Arguments = ev.Arguments
+		case "response.completed":
+			resp := ev.Response
+			if resp == nil || (resp.Status != "" && resp.Status != "completed") {
+				return false, errors.New("invalid response completion")
 			}
-			if ev.Arguments != "" {
-				rc.doneArgs = ev.Arguments
-			}
-
-		case "response.output_item.done":
-			if ev.Item == nil {
-				return false, nil
-			}
-			switch ev.Item.Type {
-			case "function_call":
-				idx := resolveIndex(ev.OutputIndex, ev.Item.ID, ev.Item.CallID)
-				rc := ensureCall(idx)
-				if ev.Item.CallID != "" {
-					rc.callID = ev.Item.CallID
-				} else if rc.callID == "" && ev.Item.ID != "" {
-					rc.callID = ev.Item.ID
-				}
-				if ev.Item.Name != "" {
-					rc.name = ev.Item.Name
-				}
-				if ev.Item.Arguments != "" {
-					rc.doneArgs = ev.Item.Arguments
-				}
-			case "message":
-				if !anyTextDelta && (ev.Item.ID == "" || !textEmitted[ev.Item.ID]) {
-					for _, part := range ev.Item.Content {
-						if part.Text != "" {
-							emit(StreamEvent{Kind: EventTextDelta, Text: part.Text})
-							anyTextDelta = true
-							if ev.Item.ID != "" {
-								textEmitted[ev.Item.ID] = true
-							}
-						}
-					}
+			if resp.Output != nil {
+				result.calls = nil
+				for index, item := range resp.Output {
+					record(index, item)
 				}
 			}
-
-		case "response.completed", "response.incomplete":
-			if ev.Response != nil {
-				if ev.Response.Usage != nil {
-					usage.PromptTokens = ev.Response.Usage.InputTokens
-					usage.CompletionTokens = ev.Response.Usage.OutputTokens
-					if ev.Response.Usage.InputTokensDetails != nil {
-						usage.CachedTokens = ev.Response.Usage.InputTokensDetails.CachedTokens
-					}
-					hasUsage = true
-				}
-				if len(accum) == 0 {
-					for i, item := range ev.Response.Output {
-						if item.Type != "function_call" {
-							continue
-						}
-						rc := ensureCall(i)
-						if item.CallID != "" {
-							rc.callID = item.CallID
-						} else {
-							rc.callID = item.ID
-						}
-						rc.name = item.Name
-						rc.doneArgs = item.Arguments
-					}
+			if u := resp.Usage; u != nil {
+				result.hasUsage = true
+				result.usage = Usage{PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens}
+				if u.InputTokensDetails != nil {
+					result.usage.CachedTokens = u.InputTokensDetails.CachedTokens
 				}
 			}
+			result.complete = true
 			return true, nil
-
-		case "response.failed":
-			if ev.Response != nil {
-				if ev.Response.Error != nil && ev.Response.Error.Message != "" {
-					return false, errors.New(ev.Response.Error.Message)
+		case "response.incomplete", "response.failed", "error":
+			if resp := ev.Response; resp != nil {
+				if resp.Error != nil && resp.Error.Message != "" {
+					return false, errors.New(resp.Error.Message)
 				}
-				if ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
-					return false, errors.New(ev.Response.IncompleteDetails.Reason)
+				if resp.IncompleteDetails != nil {
+					return false, fmt.Errorf("response incomplete: %s", resp.IncompleteDetails.Reason)
 				}
 			}
-			if ev.Error != nil && ev.Error.Message != "" {
-				return false, errors.New(ev.Error.Message)
-			}
-			return false, errors.New("responses stream failed")
-
-		case "error":
 			if ev.Error != nil && ev.Error.Message != "" {
 				return false, errors.New(ev.Error.Message)
 			}
 			if ev.Message != "" {
 				return false, errors.New(ev.Message)
 			}
-			return false, errors.New("responses stream error")
+			return false, errors.New(ev.Type)
 		}
 		return false, nil
 	})
 	if err != nil {
 		return err
 	}
-
-	if len(accum) > 0 {
-		indices := make([]int, 0, len(accum))
-		for idx := range accum {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
-
-		calls := make([]ToolCall, 0, len(indices))
-		for i, idx := range indices {
-			rc := accum[idx]
-			id := rc.callID
-			if id == "" {
-				id = fmt.Sprintf("call_%d", i)
-			}
-			args := rc.doneArgs
-			if args == "" {
-				args = rc.partialArgs.String()
-			}
-			if args == "" {
-				args = rc.initialArgs
-			}
-			if args == "" {
-				args = "{}"
-			}
-			calls = append(calls, ToolCall{
-				ID:   id,
-				Type: "function",
-				Function: ToolCallFunction{
-					Name:      rc.name,
-					Arguments: args,
-				},
-			})
-		}
-		emit(StreamEvent{
-			Kind:      EventToolCallsReady,
-			ToolCalls: calls,
-		})
-	}
-
-	if hasUsage {
-		if estimateCost {
-			usage.EstimatedCostUSD = EstimateCostUSD(model, usage)
-		}
-		emit(StreamEvent{
-			Kind:  EventUsage,
-			Usage: &usage,
-		})
-	}
-
-	emit(StreamEvent{Kind: EventDone})
-	return nil
+	return result.finish(req.Tools, model, estimateCost, emit)
 }

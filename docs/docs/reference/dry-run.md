@@ -2,7 +2,7 @@
 
 ## `asksh dry-run [--dir path] [--json] <command...>`
 
-Executes `<command...>` inside an ephemeral copy-on-temp sandbox and reports the exit code, duration, modified files, stdout, and stderr.
+Runs the command on a temporary copy of the working directory and reports the exit code, duration, modified files, stdout, and stderr.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -19,7 +19,7 @@ Duration:       18ms
 Modified files: notes.txt
 ```
 
-When the sandbox runs without OS confinement, `Sandbox` shows `tempdir (degraded)` and `Note` explains why.
+Dry-run requires an OS sandbox. If the program is missing, Asksh returns an error. If it refuses to start, check the exit code and stderr. Asksh never retries the command outside the sandbox.
 
 ## `--json` output schema
 
@@ -50,4 +50,4 @@ When the sandbox runs without OS confinement, `Sandbox` shows `tempdir (degraded
 | Project copy size cap | `10 MiB` (`10485760` bytes) |
 | Skipped entries | `.git`, `.jj`, `node_modules`, symlinks, non-regular files |
 | Stdout / stderr cap | `512 KiB` (`524288` bytes) each |
-| OS backends | `seatbelt` (`sandbox-exec` on macOS), `bwrap` (Bubblewrap on Linux), `tempdir` fallback |
+| OS backends | `seatbelt` (`sandbox-exec` on macOS), `bwrap` (Bubblewrap on Linux) |

@@ -434,7 +434,7 @@ func SubstituteParams(cmd string, defs []ParamDef, values map[string]string) (st
 			}
 		}
 
-		if (state == quoteSingle || state == quoteDouble) && !(state == quoteDouble && escaped) && strings.HasPrefix(cmd[i:], "{{") {
+		if (state == quoteSingle || state == quoteDouble && !escaped) && strings.HasPrefix(cmd[i:], "{{") {
 			if end := strings.Index(cmd[i+2:], "}}"); end >= 0 {
 				token := cmd[i : i+2+end+2]
 				if sub := paramTokenRe.FindStringSubmatch(token); len(sub) == 2 {
@@ -692,11 +692,10 @@ func authorizeCommand(
 	perms *permissions.Resolver,
 	approve func(StepDef, string, permissions.PreflightReport) bool,
 ) string {
-	report := permissions.AnalyzeCommand(cmdStr, workDir)
-	decision := perms.Check(permissions.Request{
-		Kind:      permissions.ToolShell,
-		Command:   cmdStr,
-		TargetDir: workDir,
+	decision, report := perms.CheckWithReport(permissions.Request{
+		Kind:       permissions.ToolShell,
+		Command:    cmdStr,
+		WorkingDir: workDir,
 	})
 
 	switch decision {
@@ -711,18 +710,17 @@ func authorizeCommand(
 	if approve == nil {
 		return "command requires approval"
 	}
-	if !approve(step, cmdStr, report) {
+	if !approve(step, cmdStr, *report) {
 		return "command rejected by approver"
 	}
 	return ""
 }
 
 func checkVerifySafety(verifyCmd, workDir string, perms *permissions.Resolver) string {
-	report := permissions.AnalyzeCommand(verifyCmd, workDir)
-	decision := perms.Check(permissions.Request{
-		Kind:      permissions.ToolShell,
-		Command:   verifyCmd,
-		TargetDir: workDir,
+	decision, report := perms.CheckWithReport(permissions.Request{
+		Kind:       permissions.ToolShell,
+		Command:    verifyCmd,
+		WorkingDir: workDir,
 	})
 	if decision == permissions.Deny {
 		return "verify command denied by permission rules"

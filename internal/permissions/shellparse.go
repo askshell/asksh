@@ -2,6 +2,7 @@ package permissions
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -22,63 +23,18 @@ type ParsedCommand struct {
 
 // ParseShellCommand parses command using a Bash syntax parser and extracts every subcommand and redirection.
 func ParseShellCommand(command string) ParsedCommand {
+	_, parsed := parseShell(command)
+	return parsed
+}
+
+func parseShell(command string) (*syntax.File, ParsedCommand) {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	prog, err := parser.Parse(strings.NewReader(command), "")
 	if err != nil {
-		return ParsedCommand{Opaque: true}
+		return nil, ParsedCommand{Opaque: true}
 	}
-
 	var out ParsedCommand
 	syntax.Walk(prog, func(node syntax.Node) bool {
-		if node == nil {
-			return false
-		}
-		switch n := node.(type) {
-		case *syntax.CallExpr:
-			if len(n.Args) == 0 {
-				return true
-			}
-			words := make([]string, 0, len(n.Args))
-			for i, arg := range n.Args {
-				s, dynamic := wordToText(arg)
-				if i == 0 && dynamic {
-					out.Opaque = true
-				}
-				if s != "" {
-					words = append(words, s)
-				}
-			}
-			if len(words) > 0 {
-				if words[0] == "eval" || words[0] == "source" || words[0] == "." {
-					for _, a := range n.Args[1:] {
-						if _, dyn := wordToText(a); dyn {
-							out.Opaque = true
-						}
-					}
-				}
-				sub := Subcommand{Words: words}
-				out.Subcommands = append(out.Subcommands, sub)
-			}
-		case *syntax.Stmt:
-			if len(n.Redirs) > 0 && len(out.Subcommands) > 0 {
-				// Attach redirects to the command if CallExpr hasn't been visited yet,
-				// or capture after walking Stmt. Handled below by checking Stmt directly.
-			}
-		}
-		return true
-	})
-
-	// Attach statement-level redirections to the inner CallExpr subcommands.
-	out.Subcommands = nil
-	collectStmtCommands(prog, &out)
-	if len(out.Subcommands) == 0 {
-		out.Opaque = true
-	}
-	return out
-}
-
-func collectStmtCommands(root syntax.Node, out *ParsedCommand) {
-	syntax.Walk(root, func(node syntax.Node) bool {
 		stmt, ok := node.(*syntax.Stmt)
 		if !ok {
 			return true
@@ -105,7 +61,7 @@ func collectStmtCommands(root syntax.Node, out *ParsedCommand) {
 			words := make([]string, 0, len(call.Args))
 			for i, arg := range call.Args {
 				s, dynamic := wordToText(arg)
-				if i == 0 && dynamic {
+				if dynamic && (i == 0 || len(words) > 0 && (words[0] == "source" || words[0] == ".")) {
 					out.Opaque = true
 				}
 				if s != "" {
@@ -124,22 +80,26 @@ func collectStmtCommands(root syntax.Node, out *ParsedCommand) {
 					Redirected: redirected,
 				})
 			}
-			// Walk inside CallExpr args for nested $(...) or <(...) substitutions.
-			for _, arg := range call.Args {
-				collectStmtCommands(arg, out)
-			}
-			for _, r := range stmt.Redirs {
-				collectStmtCommands(r.Word, out)
-			}
-			return false
 		}
 		return true
 	})
+	if len(out.Subcommands) == 0 {
+		out.Opaque = true
+	}
+	return prog, out
 }
 
 func wordToText(w *syntax.Word) (string, bool) {
 	if w == nil {
 		return "", false
+	}
+	if len(w.Parts) == 1 {
+		if lit, ok := w.Parts[0].(*syntax.Lit); ok {
+			return lit.Value, false
+		}
+		if sq, ok := w.Parts[0].(*syntax.SglQuoted); ok {
+			return sq.Value, false
+		}
 	}
 	var buf bytes.Buffer
 	printer := syntax.NewPrinter()
@@ -150,14 +110,6 @@ func wordToText(w *syntax.Word) (string, bool) {
 		switch part.(type) {
 		case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ArithmExp:
 			dynamic = true
-		}
-	}
-	if len(w.Parts) == 1 {
-		if lit, ok := w.Parts[0].(*syntax.Lit); ok {
-			return lit.Value, false
-		}
-		if sq, ok := w.Parts[0].(*syntax.SglQuoted); ok {
-			return sq.Value, false
 		}
 	}
 	return buf.String(), dynamic
@@ -187,15 +139,7 @@ func MatchShellPattern(words []string, pattern string, prefixBare bool) bool {
 		if prefixBare {
 			return hasWordPrefix(words, patWords)
 		}
-		if len(words) != len(patWords) {
-			return false
-		}
-		for i := range words {
-			if words[i] != patWords[i] {
-				return false
-			}
-		}
-		return true
+		return slices.Equal(words, patWords)
 	}
 
 	// General wildcard pattern across words: match joined command string for prefix/glob patterns like `ls*`
@@ -209,15 +153,7 @@ func MatchShellPattern(words []string, pattern string, prefixBare bool) bool {
 }
 
 func hasWordPrefix(words, prefix []string) bool {
-	if len(prefix) == 0 || len(words) < len(prefix) {
-		return false
-	}
-	for i := range prefix {
-		if words[i] != prefix[i] {
-			return false
-		}
-	}
-	return true
+	return len(prefix) > 0 && len(words) >= len(prefix) && slices.Equal(words[:len(prefix)], prefix)
 }
 
 func matchWordsWithWildcard(words, pat []string) bool {

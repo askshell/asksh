@@ -1,6 +1,13 @@
 # asksh
 
-`asksh` is a standalone shell command assistant and control plane. Bind it to ++question++ or ++alt+question++ in your shell, run it non-interactively in pipes, execute runbooks, target remote hosts or containers, test risky commands in a dry-run sandbox, and run background or watch jobs through `askshd`.
+Press ++question++ at your shell prompt and ask for a command.
+
+```text
+? list all Go files recursively
+$ find . -type f -name '*.go'
+```
+
+Press ++tab++ to edit it, ++enter++ to run it, or ++escape++ to cancel. To refine the answer, type a follow-up.
 
 ## Quickstart
 
@@ -10,15 +17,9 @@ Install `asksh` on macOS or Linux:
 curl -fsSL https://setup.asksh.ai | sh
 ```
 
-Restart your shell, then press ++question++ at an empty prompt or ++alt+question++ mid-buffer. You can also pass a prompt directly:
+The installer offers provider setup and adds the shell hook. Restart your shell. Press ++question++ at an empty prompt or ++alt+question++ on a partial command.
 
-```sh
-asksh "find files over 50MB modified this week"
-```
-
-The install script runs `asksh setup` to configure your LLM provider and model, and adds the shell hook to your startup file.
-
-If you want to walk through each step in detail, start with [Getting started](guide/getting-started.md). From there, [Basic usage](guide/basic-usage.md) covers driving the TUI, and [Config](configuration/config.md) documents every configuration option.
+[Getting started](guide/getting-started.md) walks through setup. See [Basic usage](guide/basic-usage.md) for shortcuts and [Permissions](configuration/permissions.md) for what tools can run.
 
 ## Supported platforms
 
@@ -26,4 +27,4 @@ If you want to walk through each step in detail, start with [Getting started](gu
 
 ## Getting help
 
-File issues on the [asksh repository](https://github.com/askshell/asksh/issues). When reporting a bug, pass `-v` or `--verbose` (or set `ASKSH_LOG=1`) and attach the log written to `~/.local/share/asksh/asksh.log`.
+File issues on the [asksh repository](https://github.com/askshell/asksh/issues). When reporting a bug, pass `-v` or `--verbose` (or set `ASKSH_LOG=1`) and check for sensitive information before sharing excerpts from `~/.local/share/asksh/asksh.log`.

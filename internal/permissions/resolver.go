@@ -52,7 +52,7 @@ type Request struct {
 	CommandHelpName string // for CommandHelp
 	MCPServer       string // for MCP
 	MCPTool         string // for MCP
-	TargetDir       string // directory whose permission hierarchy applies
+	DangerNotes     string // Model explanation for the permission prompt
 	TargetEnv       string // target environment name (e.g. "prod", "staging")
 	WorkingDir      string // working directory for default workspace & preflight checks
 	HasDynamic      bool   // for LoadSkill: true if skill embeds shell commands
@@ -213,46 +213,58 @@ func loadRuleFile(path string) (loadedFile, bool, error) {
 // cross-file allow composition, AST preflight guardrails on broad shell rules,
 // and built-in safe defaults.
 func (r *Resolver) Check(req Request) Decision {
-	workDir := strings.TrimSpace(req.WorkingDir)
-	if workDir == "" && r != nil {
-		workDir = r.workingDir
-	}
-	var wsRoot string
-	if r != nil && strings.TrimSpace(req.WorkingDir) == "" {
-		wsRoot = r.workspaceRoot
-	} else {
-		wsRoot = workspaceRootFor(workDir)
-	}
+	decision, _ := r.CheckWithReport(req)
+	return decision
+}
 
+type evaluation struct {
+	Request
+	parsed ParsedCommand
+	report *PreflightReport
+}
+
+// CheckWithReport returns the decision and the same local analysis used to
+// reach it. Non-shell tools have no command report.
+func (r *Resolver) CheckWithReport(req Request) (Decision, *PreflightReport) {
 	if r == nil {
-		return defaultDecision(req, workDir, wsRoot)
+		r = &Resolver{}
 	}
+	req.WorkingDir = strings.TrimSpace(req.WorkingDir)
+	if req.WorkingDir == "" {
+		req.WorkingDir = r.workingDir
+	}
+	e := evaluation{Request: req}
+	if req.Kind == ToolShell {
+		parsed, report := analyzeCommand(req.Command, req.WorkingDir)
+		e.parsed, e.report = parsed, &report
+	}
+	return r.check(e), e.report
+}
 
+func (r *Resolver) check(req evaluation) Decision {
 	env := strings.TrimSpace(req.TargetEnv)
 	var accumAllow []Rule
 	for _, f := range r.files {
 		if env != "" {
 			if tr, ok := f.targets[env]; ok {
-				if dec, decided := evalSection(req, tr, &accumAllow, workDir); decided {
+				if dec, decided := evalSection(req, tr, &accumAllow); decided {
 					return dec
 				}
 			}
 		}
-		if dec, decided := evalSection(req, f.base, &accumAllow, workDir); decided {
+		if dec, decided := evalSection(req, f.base, &accumAllow); decided {
 			return dec
 		}
 	}
 
-	if req.Kind == ToolShell && !req.IsRemote && len(accumAllow) > 0 && !isHighLLMDanger(req.LLMDanger) {
-		if hybridShellAllowed(req.Command, accumAllow, workDir) {
-			return Allow
-		}
+	root := r.workspaceRoot
+	if req.Kind == ToolRead && req.WorkingDir != r.workingDir {
+		root = workspaceRootFor(req.WorkingDir)
 	}
-
-	return defaultDecision(req, workDir, wsRoot)
+	return defaultDecision(req, root, accumAllow)
 }
 
-func evalSection(req Request, sec parsedRules, accumAllow *[]Rule, workingDir string) (Decision, bool) {
+func evalSection(req evaluation, sec parsedRules, accumAllow *[]Rule) (Decision, bool) {
 	for _, rule := range sec.ask {
 		if matchesRule(req, rule, true) {
 			return Ask, true
@@ -264,13 +276,13 @@ func evalSection(req Request, sec parsedRules, accumAllow *[]Rule, workingDir st
 		}
 	}
 	*accumAllow = append(*accumAllow, sec.allow...)
-	if allowCovered(req, *accumAllow, workingDir) {
+	if allowCovered(req, *accumAllow) {
 		return Allow, true
 	}
 	return Ask, false
 }
 
-func matchesRule(req Request, rule Rule, prefixBare bool) bool {
+func matchesRule(req evaluation, rule Rule, prefixBare bool) bool {
 	switch req.Kind {
 	case ToolRead:
 		// Write implies Read.
@@ -298,7 +310,7 @@ func matchesRule(req Request, rule Rule, prefixBare bool) bool {
 		if !rule.HasScope || rule.Scope == "*" {
 			return true
 		}
-		parsed := ParseShellCommand(req.Command)
+		parsed := req.parsed
 		for _, sub := range parsed.Subcommands {
 			if MatchShellPattern(sub.Words, rule.Scope, prefixBare) ||
 				MatchShellPattern(sub.Redirected, rule.Scope, prefixBare) {
@@ -366,7 +378,7 @@ func mcpMatchesScope(server, tool, scope string) bool {
 	return matchScopePattern(srvPat, server) && matchScopePattern(toolPat, tool)
 }
 
-func allowCovered(req Request, allowRules []Rule, workingDir string) bool {
+func allowCovered(req evaluation, allowRules []Rule) bool {
 	if req.Kind != ToolShell {
 		for _, rule := range allowRules {
 			if matchesRule(req, rule, false) {
@@ -376,7 +388,7 @@ func allowCovered(req Request, allowRules []Rule, workingDir string) bool {
 		return false
 	}
 
-	parsed := ParseShellCommand(req.Command)
+	parsed := req.parsed
 	if !parsed.Opaque && len(parsed.Subcommands) > 0 && allSubcommandsMatchedBySpecific(parsed.Subcommands, allowRules) {
 		return true
 	}
@@ -385,7 +397,7 @@ func allowCovered(req Request, allowRules []Rule, workingDir string) bool {
 		if isHighLLMDanger(req.LLMDanger) {
 			return false
 		}
-		return AnalyzeCommand(req.Command, workingDir).Level == RiskLow
+		return req.report.Level == RiskLow
 	}
 	return false
 }
@@ -436,29 +448,6 @@ func subcommandMatchedBySpecific(sub Subcommand, allowRules []Rule) bool {
 		}
 	}
 	return false
-}
-
-func hybridShellAllowed(command string, allowRules []Rule, workingDir string) bool {
-	if strings.TrimSpace(command) == "" {
-		return false
-	}
-	parsed := ParseShellCommand(command)
-	if parsed.Opaque || len(parsed.Subcommands) == 0 || parsed.HasFileWriteRedir {
-		return false
-	}
-	if AnalyzeCommand(command, workingDir).Level != RiskLow {
-		return false
-	}
-	for _, sub := range parsed.Subcommands {
-		if subcommandMatchedBySpecific(sub, allowRules) {
-			continue
-		}
-		if isSafeReadOnlySubcommand(sub, workingDir) {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func fileMatchesScope(filePath, scope string) bool {

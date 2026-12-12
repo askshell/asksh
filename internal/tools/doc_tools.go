@@ -40,28 +40,14 @@ func (t commandHelpTool) Enabled(_ config.Capabilities, _, _ bool) bool {
 }
 
 func (t commandHelpTool) Schema() llm.ToolDefinition {
-	return llm.ToolDefinition{
-		Type: "function",
-		Function: llm.FunctionSchema{
-			Name:        "command_help",
-			Description: "Inspect local documentation for a command or subcommand via --help or man without invoking a shell.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"command": map[string]any{
-						"type":        "string",
-						"description": "Command and optional subcommand tokens (e.g. 'git commit', 'ls', 'go test'). No flags or shell metacharacters.",
-					},
-					"mode": map[string]any{
-						"type":        "string",
-						"enum":        []string{"auto", "help", "man"},
-						"description": "Documentation source: 'auto' (try --help then man), 'help' (--help only), or 'man' (man page only).",
-					},
-				},
-				"required": []string{"command"},
-			},
+	return llm.NewTool(t.Name(), "Inspect local documentation for a command or subcommand via --help or man without invoking a shell.", map[string]any{
+		"command": map[string]any{"type": "string", "description": "Command and optional subcommand tokens (e.g. 'git commit', 'ls', 'go test'). No flags or shell metacharacters."},
+		"mode": map[string]any{
+			"type":        "string",
+			"enum":        []string{"auto", "help", "man"},
+			"description": "Documentation source: 'auto' (try --help then man), 'help' (--help only), or 'man' (man page only).",
 		},
-	}
+	}, "command")
 }
 
 func (t commandHelpTool) Permission(argsJSON, _ string) (permissions.Request, permissions.Rule, string) {
